@@ -20,6 +20,8 @@ export const PERMISSIONS = Object.freeze({
   EVENTS_MANAGE: "events:manage",
   HRD_READ: "hrd:read",
   CONTACT_READ: "contact:read",
+  TECHNICAL_DASHBOARD_READ: "technical:dashboard:read",
+  SECURITY_AUDIT_READ: "security:audit:read",
 });
 
 /**
@@ -99,6 +101,25 @@ export const ROLE_PERMISSIONS = Object.freeze({
   SAA: POSITION_PERMISSIONS.SAA,
   FINANCE: POSITION_PERMISSIONS.CPF,
   MEMBER: [PERMISSIONS.MEMBERS_READ_SELF],
+  TECHNICAL_CUSTODIAN: [
+    PERMISSIONS.MEMBERS_READ_SELF,
+    PERMISSIONS.MEMBERS_READ_DIRECTORY,
+    PERMISSIONS.ATTENDANCE_READ,
+    PERMISSIONS.ATTENDANCE_WRITE,
+    PERMISSIONS.ATTENDANCE_VISIBILITY_MANAGE,
+    PERMISSIONS.SAA_FINES_READ,
+    PERMISSIONS.SAA_FINES_WRITE,
+    PERMISSIONS.FINANCE_READ,
+    PERMISSIONS.FINANCE_WRITE,
+    PERMISSIONS.ROLES_MANAGE,
+    PERMISSIONS.SYSTEM_DIAGNOSTICS_READ,
+    PERMISSIONS.CACHE_MANAGE,
+    PERMISSIONS.EVENTS_MANAGE,
+    PERMISSIONS.HRD_READ,
+    PERMISSIONS.CONTACT_READ,
+    PERMISSIONS.TECHNICAL_DASHBOARD_READ,
+    PERMISSIONS.SECURITY_AUDIT_READ,
+  ],
 });
 
 export const POSITION_TO_DEFAULT_ROLES = Object.freeze({
@@ -263,6 +284,28 @@ export function createAuthMiddleware({ auth = defaultAuth, db = defaultDb } = {}
               ? docData.name.trim()
               : userProfile.name,
           };
+        }
+
+        // Resolve confidential TECHNICAL_CUSTODIAN role independently of users/{uid} club positions.
+        // Account suspension (disabled === true) or explicit revocation (active === false) overrides technical access.
+        if (userProfile.disabled !== true) {
+          let isTechnicalCustodian = false;
+          const envCustodianUid = typeof process.env.TECHNICAL_KEY === "string"
+            ? process.env.TECHNICAL_KEY.trim()
+            : "";
+          const custodianDoc = await db.collection("technical_custodians").doc(uid).get();
+          if (custodianDoc.exists) {
+            const custodianData = custodianDoc.data() || {};
+            isTechnicalCustodian =
+              custodianData.active === true &&
+              custodianData.role === "TECHNICAL_CUSTODIAN";
+          } else if (envCustodianUid && uid === envCustodianUid) {
+            isTechnicalCustodian = true;
+          }
+
+          if (isTechnicalCustodian && !userProfile.roles.includes("TECHNICAL_CUSTODIAN")) {
+            userProfile.roles = [...userProfile.roles, "TECHNICAL_CUSTODIAN"];
+          }
         }
       }
 

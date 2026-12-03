@@ -3,6 +3,10 @@
     "version": "1.0.0",
     "main": "server.js",
     "type": "module",
+    "contributors": [
+        { "name": "Mihir Sonawane" },
+        { "name": "Fuzail Khan" }
+    ],
     "scripts": {
         "start": "node server.js",
         "dev": "nodemon server.js"

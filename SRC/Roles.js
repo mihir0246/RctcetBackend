@@ -37,7 +37,7 @@ export function createRolesService({ auth = defaultAuth, db = defaultDb } = {}) 
       const mergedUsers = authUsers.map((user) => ({
         ...user,
         position: rolesMap[user.uid]?.position || "GBM",
-        roles: rolesMap[user.uid]?.roles || ["MEMBER"],
+        roles: (rolesMap[user.uid]?.roles || ["MEMBER"]).filter((r) => r !== "TECHNICAL_CUSTODIAN"),
         assignedAvenues: rolesMap[user.uid]?.assignedAvenues || [],
         disabled: user.disabled || rolesMap[user.uid]?.disabled === true,
       }));
@@ -87,6 +87,12 @@ export function createRolesService({ auth = defaultAuth, db = defaultDb } = {}) 
     const requestedRoles = (Array.isArray(roles) ? roles : [])
       .map((r) => String(r || "").trim().toUpperCase())
       .filter(Boolean);
+
+    if (requestedRoles.includes("TECHNICAL_CUSTODIAN")) {
+      const err = new Error("Role Manager cannot assign or modify TECHNICAL_CUSTODIAN.");
+      err.statusCode = 403;
+      throw err;
+    }
 
     for (const r of requestedRoles) {
       if (!ALLOWED_ROLES.includes(r)) {

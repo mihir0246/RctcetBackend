@@ -1,4 +1,5 @@
 import crypto from "crypto";
+import { OAuth2Client } from "google-auth-library";
 import express from "express";
 import cors from "cors";
 import helmet from "helmet";
@@ -1390,6 +1391,217 @@ app.post(
         return res.status(error.statusCode).json({ error: error.message });
       }
       res.status(500).json({ error: "Failed to retry sync record." });
+    }
+  }
+);
+
+// TECHNICAL CUSTODIAN: Dedicated Technical Dashboard & Security Audit
+const RECOVERY_TOKEN_PREFIX = "tr1.";
+const RECOVERY_TOKEN_TTL_MS = 15 * 60 * 1000;
+
+function signTechnicalRecoveryToken(sub, secret) {
+  const payload = Buffer.from(
+    JSON.stringify({ sub, scope: "technical_dashboard", exp: Date.now() + RECOVERY_TOKEN_TTL_MS }),
+    "utf8"
+  ).toString("base64url");
+  const sig = crypto.createHmac("sha256", secret).update(payload, "utf8").digest("base64url");
+  return `${RECOVERY_TOKEN_PREFIX}${payload}.${sig}`;
+}
+
+function verifyTechnicalRecoveryToken(token, secret) {
+  if (typeof token !== "string" || !token.startsWith(RECOVERY_TOKEN_PREFIX) || !secret) return null;
+  const rest = token.slice(RECOVERY_TOKEN_PREFIX.length);
+  const dotIdx = rest.indexOf(".");
+  if (dotIdx <= 0) return null;
+  const payload = rest.slice(0, dotIdx);
+  const sig = rest.slice(dotIdx + 1);
+  const expectedSig = crypto.createHmac("sha256", secret).update(payload, "utf8").digest("base64url");
+  const sigBuf = Buffer.from(sig, "utf8");
+  const expectedBuf = Buffer.from(expectedSig, "utf8");
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    if (!parsed?.sub || parsed.scope !== "technical_dashboard" || typeof parsed.exp !== "number" || Date.now() > parsed.exp) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function requireTechnicalCustodian(req, res, next) {
+  const authHeader = req.headers.authorization || "";
+  if (authHeader.startsWith("Bearer " + RECOVERY_TOKEN_PREFIX)) {
+    const rawToken = authHeader.slice("Bearer ".length).trim();
+    const recoverySecret = process.env.TECHNICAL_RECOVERY_SECRET || "";
+    const parsed = verifyTechnicalRecoveryToken(rawToken, recoverySecret);
+    if (!parsed) {
+      return res.status(401).json({ error: "Invalid or expired recovery session." });
+    }
+    req.user = {
+      uid: `recovery:${parsed.sub}`,
+      roles: ["TECHNICAL_CUSTODIAN"],
+      isRecoverySession: true,
+      disabled: false,
+    };
+    return next();
+  }
+  if (!req.user) {
+    return res.status(401).json({ error: "Authentication required. Please log in." });
+  }
+  if (req.user.disabled === true) {
+    return res.status(403).json({ error: "Account is disabled." });
+  }
+  if (!Array.isArray(req.user.roles) || !req.user.roles.includes("TECHNICAL_CUSTODIAN")) {
+    return res.status(403).json({ error: "Insufficient permissions." });
+  }
+  next();
+}
+
+app.post("/api/technical/recovery/google", async (req, res) => {
+  const clientId = (process.env.GOOGLE_RECOVERY_CLIENT_ID || "").trim();
+  const expectedSub = (process.env.GOOGLE_RECOVERY_SUB || "").trim();
+  const recoverySecret = (process.env.TECHNICAL_RECOVERY_SECRET || "").trim();
+  if (!clientId || !expectedSub || !recoverySecret) {
+    return res.status(503).json({ error: "Google recovery sign-in is not configured." });
+  }
+  const idToken = typeof req.body?.idToken === "string" ? req.body.idToken.trim() : "";
+  if (!idToken) {
+    return res.status(400).json({ error: "Missing Google idToken." });
+  }
+  const correlationId = req.headers["x-correlation-id"] || `rec-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    const verifyFn =
+      deps.verifyGoogleIdToken ||
+      (async (token, aud) => {
+        const client = new OAuth2Client(aud);
+        const ticket = await client.verifyIdToken({ idToken: token, audience: aud });
+        return ticket.getPayload();
+      });
+    const payload = await verifyFn(idToken, clientId);
+    const actualSub = typeof payload?.sub === "string" ? payload.sub.trim() : "";
+    const emailVerified = payload?.email_verified === true;
+    const subBuf = Buffer.from(actualSub, "utf8");
+    const expectedBuf = Buffer.from(expectedSub, "utf8");
+    const subMatch = emailVerified && subBuf.length === expectedBuf.length && crypto.timingSafeEqual(subBuf, expectedBuf);
+
+    if (!subMatch) {
+      if (db) {
+        await db.collection("security_audit_logs").add({
+          actorUid: actualSub ? `google:${actualSub}` : "unknown",
+          action: "TECHNICAL_RECOVERY_DENIED",
+          resource: "technical_recovery",
+          timestamp: new Date().toISOString(),
+          outcome: "DENIED",
+          correlationId,
+        });
+      }
+      return res.status(403).json({ error: "Google account is not authorized for technical recovery." });
+    }
+
+    if (db) {
+      await db.collection("security_audit_logs").add({
+        actorUid: `recovery:${actualSub}`,
+        action: "TECHNICAL_RECOVERY_LOGIN",
+        resource: "technical_recovery",
+        timestamp: new Date().toISOString(),
+        outcome: "SUCCESS",
+        correlationId,
+      });
+    }
+    const token = signTechnicalRecoveryToken(actualSub, recoverySecret);
+    return res.json({ token, expiresInSeconds: Math.floor(RECOVERY_TOKEN_TTL_MS / 1000) });
+  } catch {
+    return res.status(401).json({ error: "Invalid Google ID token." });
+  }
+});
+
+app.get(
+  "/api/technical/dashboard",
+  requireTechnicalCustodian,
+  requirePermission({ permission: PERMISSIONS.TECHNICAL_DASHBOARD_READ }),
+  async (req, res) => {
+    const correlationId = req.headers["x-correlation-id"] || `tech-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    try {
+      const failures = db ? await listFailedSyncs(db) : [];
+      if (db) {
+        await db.collection("security_audit_logs").add({
+          actorUid: req.user.uid,
+          action: "TECHNICAL_DASHBOARD_VIEW",
+          resource: "technical_dashboard",
+          timestamp: new Date().toISOString(),
+          outcome: "SUCCESS",
+          correlationId,
+        });
+      }
+      res.json({
+        health: {
+          status: "OK",
+          uptimeSeconds: Math.floor(process.uptime()),
+          timestamp: new Date().toISOString(),
+        },
+        system: {
+          nodeVersion: process.version,
+          platform: process.platform,
+          environment: process.env.NODE_ENV || "development",
+          version: "1.0.0",
+        },
+        cache: getCacheStats(),
+        sync: {
+          failedCount: failures.length,
+          failures,
+        },
+        effectivePermissions: expandUserPermissions(req.user),
+      });
+    } catch (error) {
+      res.status(500).json({ error: "Failed to load technical dashboard." });
+    }
+  }
+);
+
+app.get(
+  "/api/technical/audit",
+  requireTechnicalCustodian,
+  requirePermission({ permission: PERMISSIONS.SECURITY_AUDIT_READ }),
+  async (req, res) => {
+    const correlationId = req.headers["x-correlation-id"] || `audit-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    try {
+      let auditLogs = [];
+      let custodianRecords = [];
+      if (db) {
+        const auditSnap = await db.collection("security_audit_logs").get();
+        auditLogs = auditSnap.docs
+          .map((d) => ({ id: d.id, ...(d.data() || {}) }))
+          .sort((a, b) => String(b.timestamp || "").localeCompare(String(a.timestamp || "")))
+          .slice(0, 50);
+
+        const custodianSnap = await db.collection("technical_custodians").get();
+        custodianRecords = custodianSnap.docs.map((d) => {
+          const data = d.data() || {};
+          return {
+            uid: d.id,
+            role: data.role || "TECHNICAL_CUSTODIAN",
+            active: data.active === true,
+            authorizedBy: data.authorizedBy || null,
+            updatedAt: data.updatedAt || null,
+          };
+        });
+
+        await db.collection("security_audit_logs").add({
+          actorUid: req.user.uid,
+          action: "SECURITY_AUDIT_VIEW",
+          resource: "security_audit_logs",
+          timestamp: new Date().toISOString(),
+          outcome: "SUCCESS",
+          correlationId,
+        });
+      }
+      res.json({ auditLogs, custodianRecords });
+    } catch (error) {
+      res.status(500).json({ error: "Failed to load security audit records." });
     }
   }
 );
