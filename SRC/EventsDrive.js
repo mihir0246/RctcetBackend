@@ -1,40 +1,53 @@
-// EventsDrive.js
+// EventsDrive.js — Reads strictly from Firestore `eventsDrive` or authenticated Sheets API
+// (Unauthenticated gviz/tq queries against shared SPREADSHEET_ID removed to allow locking PII sheets private)
 import { authenticateSheets } from "./auth.js";
-import axios from "axios";
-import dotenv from "dotenv";
-
-dotenv.config();
-
-const spreadsheetId = process.env.SPREADSHEET_ID;
-const sheetName = "EventsDrive!A:C"; // 3 columns
+import { db } from "./firebase.js";
 
 // ---------- READ ----------
 async function readEventsDrive() {
-    const query = `select A,B,C`; // Date, Event name, Drive link
-    const url = `https://docs.google.com/spreadsheets/d/${spreadsheetId}/gviz/tq?sheet=EventsDrive&tq=${encodeURIComponent(
-        query
-    )}`;
-
+  if (db) {
     try {
-        const response = await axios.get(url);
-        const data = JSON.parse(response.data.substr(47).slice(0, -2));
-
-        if (!data.table.rows.length) {
-            console.log("No rows found.");
-            return [];
-        }
-
-        const rows = data.table.rows.map((row) => ({
-            date: row.c[0]?.v || "",
-            eventName: row.c[1]?.v || "",
-            driveLink: row.c[2]?.v || "",
-        }));
-
-        return rows;
-    } catch (error) {
-        console.error("Error reading EventsDrive data:", error.message);
-        return [];
+      const snapshot = await db.collection("eventsDrive").get();
+      if (!snapshot.empty) {
+        return snapshot.docs.map((doc) => {
+          const data = doc.data() || {};
+          return {
+            date: data.date || "",
+            eventName: data.eventName || "",
+            driveLink: data.driveLink || "",
+          };
+        });
+      }
+    } catch (err) {
+      console.warn("Firestore EventsDrive read warning:", err.message);
     }
+  }
+
+  const dedicatedSpreadsheetId = (process.env.EVENTS_DRIVE_SPREADSHEET_ID || "").trim();
+  if (!dedicatedSpreadsheetId) {
+    return [];
+  }
+
+  const sheets = await authenticateSheets();
+  if (!sheets) {
+    return [];
+  }
+
+  try {
+    const response = await sheets.spreadsheets.values.get({
+      spreadsheetId: dedicatedSpreadsheetId,
+      range: "EventsDrive!A2:C",
+    });
+    const rows = response.data?.values || [];
+    return rows.map((row) => ({
+      date: row[0] || "",
+      eventName: row[1] || "",
+      driveLink: row[2] || "",
+    }));
+  } catch (error) {
+    console.error("Error reading EventsDrive data via authenticated Sheets API:", error.message);
+    return [];
+  }
 }
 
 export { readEventsDrive };

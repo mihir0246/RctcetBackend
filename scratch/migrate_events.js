@@ -1,8 +1,9 @@
 import { db } from "../SRC/firebase.js";
 import fetch from "node-fetch";
+import { requireServerEnv } from "../SRC/appsScriptClient.js";
 
-const APPS_SCRIPT_URL = process.env.VITE_APPS_SCRIPT_URL;
-const ADMIN_KEY = process.env.VITE_ADMIN_KEY;
+const APPS_SCRIPT_URL = requireServerEnv("APPS_SCRIPT_EVENTS_URL");
+const ADMIN_KEY = requireServerEnv("APPS_SCRIPT_ADMIN_KEY");
 
 async function migrateMissingEvents() {
   console.log("Fetching all events from Google Sheets...");

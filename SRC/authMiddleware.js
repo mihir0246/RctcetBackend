@@ -1,146 +1,425 @@
-import { auth, db } from "./firebase.js";
+import { auth as defaultAuth, db as defaultDb } from "./firebase.js";
 
 /**
- * Middleware to verify Firebase ID Token (Bearer Token)
- * Attaches user profile, position, and assignedAvenues to req.user
+ * Centralized Phase 0 Named Permissions.
+ * Club positions are mapped centrally below; avoid duplicating ad-hoc role lists in routes.
  */
-export async function verifyAuth(req, res, next) {
-  const authHeader = req.headers.authorization;
-  
-  if (!authHeader || !authHeader.startsWith("Bearer ")) {
-    console.warn(`[verifyAuth] Missing or invalid auth header on ${req.method} ${req.url}:`, authHeader);
-    req.user = null;
-    return next();
+export const PERMISSIONS = Object.freeze({
+  MEMBERS_READ_SELF: "members:read:self",
+  MEMBERS_READ_DIRECTORY: "members:read:directory",
+  ATTENDANCE_READ: "attendance:read",
+  ATTENDANCE_WRITE: "attendance:write",
+  ATTENDANCE_VISIBILITY_MANAGE: "attendance:visibility:manage",
+  SAA_FINES_READ: "saa:fines:read",
+  SAA_FINES_WRITE: "saa:fines:write",
+  FINANCE_READ: "finance:read",
+  FINANCE_WRITE: "finance:write",
+  ROLES_MANAGE: "roles:manage",
+  SYSTEM_DIAGNOSTICS_READ: "system:diagnostics:read",
+  CACHE_MANAGE: "cache:manage",
+  EVENTS_MANAGE: "events:manage",
+  HRD_READ: "hrd:read",
+  CONTACT_READ: "contact:read",
+});
+
+/**
+ * Exact existing privilege boundaries expressed via named permissions.
+ * IMPORTANT: Do not expand any position's access during Phase 0 containment.
+ */
+export const POSITION_PERMISSIONS = Object.freeze({
+  PRESIDENT: ["*"],
+  SECRETARY: [
+    PERMISSIONS.MEMBERS_READ_SELF,
+    PERMISSIONS.MEMBERS_READ_DIRECTORY,
+    PERMISSIONS.ATTENDANCE_READ,
+    PERMISSIONS.ATTENDANCE_WRITE,
+    PERMISSIONS.ATTENDANCE_VISIBILITY_MANAGE,
+    PERMISSIONS.SYSTEM_DIAGNOSTICS_READ,
+    PERMISSIONS.CACHE_MANAGE,
+    PERMISSIONS.EVENTS_MANAGE,
+    PERMISSIONS.HRD_READ,
+    PERMISSIONS.CONTACT_READ,
+  ],
+  JOINT_SECRETARY: [
+    PERMISSIONS.MEMBERS_READ_SELF,
+    PERMISSIONS.MEMBERS_READ_DIRECTORY,
+    PERMISSIONS.ATTENDANCE_READ,
+    PERMISSIONS.ATTENDANCE_WRITE,
+    PERMISSIONS.SYSTEM_DIAGNOSTICS_READ,
+    PERMISSIONS.CACHE_MANAGE,
+    PERMISSIONS.EVENTS_MANAGE,
+    PERMISSIONS.CONTACT_READ,
+  ],
+  VICE_PRESIDENT: [
+    PERMISSIONS.MEMBERS_READ_SELF,
+    PERMISSIONS.MEMBERS_READ_DIRECTORY,
+    PERMISSIONS.ATTENDANCE_READ,
+    PERMISSIONS.ATTENDANCE_WRITE,
+    PERMISSIONS.SYSTEM_DIAGNOSTICS_READ,
+    PERMISSIONS.CACHE_MANAGE,
+    PERMISSIONS.EVENTS_MANAGE,
+    PERMISSIONS.CONTACT_READ,
+  ],
+  SAA: [
+    PERMISSIONS.MEMBERS_READ_SELF,
+    PERMISSIONS.MEMBERS_READ_DIRECTORY,
+    PERMISSIONS.ATTENDANCE_READ,
+    PERMISSIONS.ATTENDANCE_WRITE,
+    PERMISSIONS.SAA_FINES_READ,
+    PERMISSIONS.SAA_FINES_WRITE,
+    PERMISSIONS.HRD_READ,
+  ],
+  CPF: [
+    PERMISSIONS.MEMBERS_READ_SELF,
+    PERMISSIONS.FINANCE_READ,
+    PERMISSIONS.FINANCE_WRITE,
+  ],
+  CP_HRD: [
+    PERMISSIONS.MEMBERS_READ_SELF,
+    PERMISSIONS.MEMBERS_READ_DIRECTORY,
+    PERMISSIONS.ATTENDANCE_READ,
+    PERMISSIONS.ATTENDANCE_WRITE,
+    PERMISSIONS.HRD_READ,
+  ],
+  PR_HEAD: [
+    PERMISSIONS.MEMBERS_READ_SELF,
+    PERMISSIONS.CONTACT_READ,
+  ],
+  GBM: [PERMISSIONS.MEMBERS_READ_SELF],
+  MEMBER: [PERMISSIONS.MEMBERS_READ_SELF],
+  CORE: [PERMISSIONS.MEMBERS_READ_SELF],
+  AVENUE_DIRECTOR: [PERMISSIONS.MEMBERS_READ_SELF],
+});
+
+export const ROLE_PERMISSIONS = Object.freeze({
+  MASTER_ADMIN: ["*"],
+  SECRETARY: POSITION_PERMISSIONS.SECRETARY,
+  JOINT_SECRETARY: POSITION_PERMISSIONS.JOINT_SECRETARY,
+  VICE_PRESIDENT: POSITION_PERMISSIONS.VICE_PRESIDENT,
+  SAA: POSITION_PERMISSIONS.SAA,
+  FINANCE: POSITION_PERMISSIONS.CPF,
+  MEMBER: [PERMISSIONS.MEMBERS_READ_SELF],
+});
+
+export const POSITION_TO_DEFAULT_ROLES = Object.freeze({
+  PRESIDENT: ["MASTER_ADMIN", "MEMBER"],
+  SECRETARY: ["SECRETARY", "MEMBER"],
+  JOINT_SECRETARY: ["JOINT_SECRETARY", "MEMBER"],
+  VICE_PRESIDENT: ["VICE_PRESIDENT", "MEMBER"],
+  SAA: ["SAA", "MEMBER"],
+  CPF: ["FINANCE", "MEMBER"],
+  CP_HRD: ["MEMBER"],
+  PR_HEAD: ["MEMBER"],
+  AVENUE_DIRECTOR: ["MEMBER"],
+  CORE: ["MEMBER"],
+  GBM: ["MEMBER"],
+  MEMBER: ["MEMBER"],
+});
+
+export const ALLOWED_POSITIONS = Object.freeze(Object.keys(POSITION_PERMISSIONS));
+export const ALLOWED_ROLES = Object.freeze(Object.keys(ROLE_PERMISSIONS));
+export const ALLOWED_MEMBERSHIP_STATUSES = Object.freeze(["ACTIVE", "INACTIVE", "ALUMNI", "NONE"]);
+
+/**
+ * Membership gate separated from Firebase Auth & administrative roles:
+ * having a Firebase Auth account alone never confers active membership.
+ */
+export function isActiveMember(user) {
+  if (!user || user.disabled === true) return false;
+  const memberId = typeof user.memberId === "string" ? user.memberId.trim() : "";
+  const status = String(user.membershipStatus || "NONE").trim().toUpperCase();
+  return Boolean(memberId && status === "ACTIVE");
+}
+
+/**
+ * Resolves the effective permission set for an authenticated user.
+ */
+export function resolveUserPermissions(user) {
+  if (!user || user.disabled === true) {
+    return new Set();
   }
 
-  const idToken = authHeader.split("Bearer ")[1];
+  const perms = new Set([PERMISSIONS.MEMBERS_READ_SELF]);
+  const normalizedPosition = String(user.position || "").trim().toUpperCase();
+  const roles = Array.isArray(user.roles)
+    ? user.roles.map((r) => String(r || "").trim().toUpperCase())
+    : [];
 
-  try {
-    if (!auth) {
+  for (const perm of POSITION_PERMISSIONS[normalizedPosition] || []) {
+    perms.add(perm);
+  }
+
+  for (const role of roles) {
+    for (const perm of ROLE_PERMISSIONS[role] || []) {
+      perms.add(perm);
+    }
+  }
+
+  return perms;
+}
+
+export function hasPermission(user, permission) {
+  if (!permission) return false;
+  const perms = resolveUserPermissions(user);
+  return perms.has("*") || perms.has(permission);
+}
+
+/**
+ * Expands wildcards into concrete sorted permission identifiers for frontend UI consumption.
+ */
+export function expandUserPermissions(user) {
+  const perms = resolveUserPermissions(user);
+  if (perms.has("*")) {
+    return Object.values(PERMISSIONS).sort();
+  }
+  return Array.from(perms).sort();
+}
+
+/**
+ * Factory for auth middlewares (supports dependency injection for unit/integration tests).
+ */
+export function createAuthMiddleware({ auth = defaultAuth, db = defaultDb } = {}) {
+  /**
+   * Middleware to verify Firebase ID Token (Bearer Token) with revocation checks.
+   * Attaches immutable uid, verified email flags, position, roles, and assignedAvenues to req.user.
+   */
+  async function verifyAuth(req, res, next) {
+    const authHeader = req.headers.authorization;
+
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
       req.user = null;
       return next();
     }
 
-    const decodedToken = await auth.verifyIdToken(idToken);
-    const { uid, email } = decodedToken;
-
-    // Fetch position & assigned avenues from Firestore users collection
-    let userProfile = {
-      uid,
-      email,
-      position: "GBM", // Default to General Body Member (GBM)
-      roles: ["MEMBER"],
-      assignedAvenues: [],
-      name: decodedToken.name || email.split("@")[0],
-    };
-
-    if (db) {
-      const userDoc = await db.collection("users").doc(uid).get();
-      if (userDoc.exists) {
-        userProfile = { ...userProfile, ...userDoc.data() };
-      }
+    const idToken = authHeader.slice("Bearer ".length).trim();
+    if (!idToken || !auth) {
+      req.user = null;
+      return next();
     }
 
-    req.user = userProfile;
-    next();
-  } catch (error) {
-    console.error("Error verifying Firebase auth token:", error.message, error);
-    req.user = null;
-    next();
-  }
-}
+    try {
+      // Enforce checkRevoked = true so revoked or disabled Firebase sessions are rejected
+      const decodedToken = await auth.verifyIdToken(idToken, true);
+      const { uid } = decodedToken;
+      const tokenEmail = typeof decodedToken.email === "string" ? decodedToken.email : "";
 
-/**
- * Middleware enforcing mandatory authentication
- */
-export function requireAuth(req, res, next) {
-  if (!req.user) {
-    return res.status(401).json({ error: "Authentication required. Please log in." });
-  }
-  next();
-}
+      let userProfile = {
+        uid,
+        email: tokenEmail,
+        emailVerified: Boolean(decodedToken.email_verified),
+        position: "GBM",
+        roles: ["MEMBER"],
+        assignedAvenues: [],
+        memberId: null,
+        membershipStatus: "NONE",
+        disabled: false,
+        name: decodedToken.name || (tokenEmail ? tokenEmail.split("@")[0] : uid),
+      };
 
-/**
- * Strict Permission Middleware enforcing RCTCET Privilege Boundaries:
- * - PRESIDENT: Master access to all routes, ledgers, and settings.
- * - SECRETARY: High executive access.
- * - JOINT_SECRETARY: Limited executive access (subordinate to Secretary).
- * - SAA: SAA fine ledger (Strictly SAA & PRESIDENT only).
- * - CPF: Finance ledger (Strictly CPF & PRESIDENT only).
- */
-export function requirePermission({
-  allowedPositions = [],
-  requiredAvenue = null,
-  isSaaOnly = false,
-  isFinanceOnly = false,
-  isMasterAdminOnly = false,
-} = {}) {
-  return (req, res, next) => {
+      if (decodedToken.disabled === true) {
+        req.user = null;
+        return next();
+      }
+
+      if (db) {
+        const userDoc = await db.collection("users").doc(uid).get();
+        if (userDoc.exists) {
+          const docData = userDoc.data() || {};
+          // Allowlist only trusted RBAC/profile attributes from users/{uid};
+          // never accept ad-hoc permissions arrays or overwrite token uid/emailVerified
+          const rawPos = typeof docData.position === "string" ? docData.position.trim().toUpperCase() : "";
+          const validPos = ALLOWED_POSITIONS.includes(rawPos) ? rawPos : "GBM";
+          const rawRoles = Array.isArray(docData.roles)
+            ? docData.roles
+                .map((r) => String(r || "").trim().toUpperCase())
+                .filter((r) => ALLOWED_ROLES.includes(r))
+            : ["MEMBER"];
+
+          const rawStatus =
+            typeof docData.membershipStatus === "string"
+              ? docData.membershipStatus.trim().toUpperCase()
+              : "NONE";
+          const validMembershipStatus = ALLOWED_MEMBERSHIP_STATUSES.includes(rawStatus)
+            ? rawStatus
+            : "NONE";
+          const validMemberId =
+            typeof docData.memberId === "string" && docData.memberId.trim()
+              ? docData.memberId.trim()
+              : null;
+
+          userProfile = {
+            uid,
+            email: tokenEmail || (typeof docData.email === "string" ? docData.email : ""),
+            emailVerified: Boolean(decodedToken.email_verified),
+            position: validPos,
+            roles: rawRoles.length > 0 ? rawRoles : ["MEMBER"],
+            assignedAvenues: Array.isArray(docData.assignedAvenues)
+              ? docData.assignedAvenues.filter((a) => typeof a === "string")
+              : [],
+            memberId: validMemberId,
+            membershipStatus: validMembershipStatus,
+            disabled: docData.disabled === true,
+            name: typeof docData.name === "string" && docData.name.trim()
+              ? docData.name.trim()
+              : userProfile.name,
+          };
+        }
+      }
+
+      req.user = userProfile;
+      next();
+    } catch (error) {
+      console.warn(`[verifyAuth] Token rejected on ${req.method} ${req.path}: ${error.code || error.message}`);
+      req.user = null;
+      next();
+    }
+  }
+
+  /**
+   * Middleware enforcing mandatory authentication and active account status.
+   */
+  function requireAuth(req, res, next) {
     if (!req.user) {
-      return res.status(401).json({ error: "Authentication required." });
+      return res.status(401).json({ error: "Authentication required. Please log in." });
     }
-
-    const { position, assignedAvenues = [], roles = [] } = req.user;
-    const normalizedPosition = (position || "").toUpperCase();
-
-    // Master Admin Override: PRESIDENT has full master access to everything
-    if (normalizedPosition === "PRESIDENT" || roles.includes("MASTER_ADMIN")) {
-      return next();
+    if (req.user.disabled === true) {
+      return res.status(403).json({ error: "Account is disabled." });
     }
+    next();
+  }
 
-    // Master Admin Only routes (e.g. Master Role Assignment)
-    if (isMasterAdminOnly) {
-      return res.status(403).json({ error: "Access denied. Restricted strictly to the President." });
+  /**
+   * Middleware restricting member portal / member-only endpoints strictly to verified ACTIVE roster members.
+   * Rejects INACTIVE/ALUMNI accounts and non-roster Firebase Auth accounts with 403.
+   */
+  function requireActiveMember(req, res, next) {
+    if (!req.user) {
+      return res.status(401).json({ error: "Authentication required. Please log in." });
     }
+    if (req.user.disabled === true) {
+      return res.status(403).json({ error: "Account is disabled." });
+    }
+    if (!isActiveMember(req.user)) {
+      return res.status(403).json({
+        error: "Active RCTCET roster membership is required to access this resource.",
+        code: "MEMBERSHIP_INACTIVE",
+      });
+    }
+    next();
+  }
 
-    // SAA Only routes (Strictly SAA & PRESIDENT only; no CPF or others)
-    if (isSaaOnly) {
-      if (normalizedPosition === "SAA" || roles.includes("SAA")) {
+  /**
+   * Strict Permission Middleware enforcing centralized permissions and legacy boundary flags.
+   */
+  function requirePermission({
+    permission = null,
+    allowedPositions = [],
+    requiredAvenue = null,
+    isSaaOnly = false,
+    isFinanceOnly = false,
+    isMasterAdminOnly = false,
+  } = {}) {
+    return (req, res, next) => {
+      if (!req.user) {
+        return res.status(401).json({ error: "Authentication required." });
+      }
+      if (req.user.disabled === true) {
+        return res.status(403).json({ error: "Account is disabled." });
+      }
+
+      const { position, assignedAvenues = [], roles = [] } = req.user;
+      const normalizedPosition = String(position || "").trim().toUpperCase();
+      const normalizedRoles = Array.isArray(roles)
+        ? roles.map((r) => String(r || "").trim().toUpperCase())
+        : [];
+
+      // Default-deny when no explicit authorization rule or permission is specified
+      if (
+        !permission &&
+        !isMasterAdminOnly &&
+        !isSaaOnly &&
+        !isFinanceOnly &&
+        (!Array.isArray(allowedPositions) || allowedPositions.length === 0) &&
+        !requiredAvenue
+      ) {
+        return res.status(403).json({ error: "Access denied. Explicit permission policy required." });
+      }
+
+      // Named permission check (preferred centralized RBAC entry point)
+      if (permission) {
+        if (hasPermission(req.user, permission)) {
+          return next();
+        }
+        return res.status(403).json({ error: `Access denied. Missing required permission: ${permission}` });
+      }
+
+      // Master Admin Override: PRESIDENT has full master access to everything
+      if (normalizedPosition === "PRESIDENT" || normalizedRoles.includes("MASTER_ADMIN")) {
         return next();
       }
-      return res.status(403).json({ error: "Access denied. Restricted strictly to SAA and President." });
-    }
 
-    // Finance Only routes (Strictly CPF & PRESIDENT only; no SAA or others)
-    if (isFinanceOnly) {
-      if (normalizedPosition === "CPF" || roles.includes("FINANCE")) {
+      // Master Admin Only routes (e.g. Master Role Assignment)
+      if (isMasterAdminOnly) {
+        return res.status(403).json({ error: "Access denied. Restricted strictly to the President." });
+      }
+
+      // SAA Only routes (Strictly SAA & PRESIDENT only; no CPF or others)
+      if (isSaaOnly) {
+        if (normalizedPosition === "SAA" || normalizedRoles.includes("SAA")) {
+          return next();
+        }
+        return res.status(403).json({ error: "Access denied. Restricted strictly to SAA and President." });
+      }
+
+      // Finance Only routes (Strictly CPF & PRESIDENT only; no SAA or others)
+      if (isFinanceOnly) {
+        if (normalizedPosition === "CPF" || normalizedRoles.includes("FINANCE")) {
+          return next();
+        }
+        return res.status(403).json({ error: "Access denied. Restricted strictly to CPF and President." });
+      }
+
+      // Secretary access (High executive access)
+      if (normalizedPosition === "SECRETARY" || normalizedRoles.includes("SECRETARY")) {
         return next();
       }
-      return res.status(403).json({ error: "Access denied. Restricted strictly to CPF and President." });
-    }
 
-    // Secretary access (High executive access)
-    if (normalizedPosition === "SECRETARY" || roles.includes("SECRETARY")) {
-      return next();
-    }
-
-    // Joint Secretary access (Limited executive access)
-    if (normalizedPosition === "JOINT_SECRETARY" || roles.includes("JOINT_SECRETARY")) {
-      if (allowedPositions.includes("JOINT_SECRETARY") || allowedPositions.length === 0) {
-        return next();
+      // Joint Secretary access (Limited executive access)
+      if (normalizedPosition === "JOINT_SECRETARY" || normalizedRoles.includes("JOINT_SECRETARY")) {
+        if (allowedPositions.includes("JOINT_SECRETARY") || allowedPositions.length === 0) {
+          return next();
+        }
       }
-    }
 
-    // Check specific allowed positions
-    if (allowedPositions.length > 0) {
-      const hasPosition = allowedPositions.some(
-        (pos) => pos.toUpperCase() === normalizedPosition || roles.includes(pos.toUpperCase())
-      );
-      if (hasPosition) {
-        return next();
+      // Check specific allowed positions
+      if (allowedPositions.length > 0) {
+        const hasPosition = allowedPositions.some(
+          (pos) => pos.toUpperCase() === normalizedPosition || normalizedRoles.includes(pos.toUpperCase())
+        );
+        if (hasPosition) {
+          return next();
+        }
       }
-    }
 
-    // Check avenue match
-    if (requiredAvenue) {
-      const hasAvenue =
-        assignedAvenues.includes("ALL") ||
-        assignedAvenues.some((av) => av.toLowerCase() === requiredAvenue.toLowerCase());
-      if (hasAvenue) {
-        return next();
+      // Check avenue match
+      if (requiredAvenue) {
+        const hasAvenue =
+          assignedAvenues.includes("ALL") ||
+          assignedAvenues.some((av) => av.toLowerCase() === requiredAvenue.toLowerCase());
+        if (hasAvenue) {
+          return next();
+        }
       }
-    }
 
-    return res.status(403).json({ error: "Access denied. Insufficient position or avenue permissions." });
-  };
+      return res.status(403).json({ error: "Access denied. Insufficient position or avenue permissions." });
+    };
+  }
+
+  return { verifyAuth, requireAuth, requireActiveMember, requirePermission };
 }
+
+const defaultMiddlewares = createAuthMiddleware();
+export const verifyAuth = defaultMiddlewares.verifyAuth;
+export const requireAuth = defaultMiddlewares.requireAuth;
+export const requireActiveMember = defaultMiddlewares.requireActiveMember;
+export const requirePermission = defaultMiddlewares.requirePermission;

@@ -1,31 +1,486 @@
+import crypto from "crypto";
 import express from "express";
 import cors from "cors";
+import helmet from "helmet";
+import rateLimit from "express-rate-limit";
 import dotenv from "dotenv";
-import { verifyAuth, requireAuth, requirePermission } from "./SRC/authMiddleware.js";
-import { db, auth as firebaseAuth } from "./SRC/firebase.js";
+import path from "path";
+import { fileURLToPath } from "url";
+import { FieldValue as DefaultFieldValue } from "firebase-admin/firestore";
+import { getAllowedOrigins, validateStartupEnv } from "./SRC/envConfig.js";
+import {
+  PERMISSIONS,
+  hasPermission,
+  expandUserPermissions,
+  isActiveMember,
+  createAuthMiddleware,
+  verifyAuth as defaultVerifyAuth,
+  requireAuth as defaultRequireAuth,
+  requireActiveMember as defaultRequireActiveMember,
+  requirePermission as defaultRequirePermission,
+} from "./SRC/authMiddleware.js";
+import { canonicalJsonStringify, verifySignedAppsScriptEnvelope } from "./SRC/appsScriptClient.js";
+import { dispatchAppsScriptSync, stageOutboxInTransaction, listFailedSyncs, retryFailedSync } from "./SRC/syncOutbox.js";
+import {
+  parseWithZod,
+  AssignPositionSchema,
+  SaaFineCreateSchema,
+  SaaFineUpdateSchema,
+  SaaFinePaySchema,
+  FinanceEntrySchema,
+  ContactUsSchema,
+  FeedBackSchema,
+  EventCreateSchema,
+  EventUpdateSchema,
+  MemberRegistrationSchema,
+  AttendanceSubmitSchema,
+  MemberSyncSchema,
+  MemberOtpRequestSchema,
+  MemberActivateSchema,
+  AttendanceVisibilityUpdateSchema,
+} from "./SRC/validation.js";
+import { db as defaultDb, auth as defaultFirebaseAuth } from "./SRC/firebase.js";
 
 // Database Service Modules with Dual-Sync
-import { readSaaFine, appendSaaFine, updateSaaFine, deleteSaaFine } from "./SRC/SaaFine.js";
-import { sendFineIssuedEmail, sendFineReceiptEmail } from "./SRC/mailer.js";
+import {
+  readSaaFine as defaultReadSaaFine,
+  appendSaaFine as defaultAppendSaaFine,
+  updateSaaFine as defaultUpdateSaaFine,
+  markSaaFinePaid as defaultMarkSaaFinePaid,
+  deleteSaaFine as defaultDeleteSaaFine,
+  createSaaFineService,
+} from "./SRC/SaaFine.js";
+import { sendFineIssuedEmail, sendFineReceiptEmail, sendMemberOtpEmail, sendMemberAlreadyActiveNoticeEmail } from "./SRC/mailer.js";
+import { createMemberIdentityService } from "./SRC/memberIdentity.js";
 import { readContactUs, appendDataContactUs } from "./SRC/ContactUs.js";
 import { readEventsDrive } from "./SRC/EventsDrive.js";
 import { appendFeedBack } from "./SRC/FeedBack.js";
-import { getAllEvents, getEvent, toggleEvent, deleteEvent, createEvent, editEvent } from "./SRC/Events.js";
-import { getAllUsers, assignPosition } from "./SRC/Roles.js";
-import { submitRegistration, getEventCounts } from "./SRC/Registrations.js";
+import {
+  getAllEvents as defaultGetAllEvents,
+  getEvent as defaultGetEvent,
+  toggleEvent as defaultToggleEvent,
+  deleteEvent as defaultDeleteEvent,
+  createEvent as defaultCreateEvent,
+  editEvent as defaultEditEvent,
+  createEventsService,
+} from "./SRC/Events.js";
+import {
+  getAllUsers as defaultGetAllUsers,
+  assignPosition as defaultAssignPosition,
+  createRolesService,
+} from "./SRC/Roles.js";
+import {
+  submitRegistration as defaultSubmitRegistration,
+  getEventCounts as defaultGetEventCounts,
+  createRegistrationService,
+} from "./SRC/Registrations.js";
 import { getHrdReport } from "./SRC/HRD.js";
-import { getCache, setCache, invalidateCache, getCacheStats } from "./SRC/cache.js";
+import {
+  getCache as defaultGetCache,
+  setCache as defaultSetCache,
+  invalidateCache as defaultInvalidateCache,
+  getCacheStats as defaultGetCacheStats,
+} from "./SRC/cache.js";
 
 dotenv.config();
 
-const app = express();
-app.set("trust proxy", 1);
-app.use(cors());
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+const MEMBERSHIP_ALLOWED_FIELDS = [
+  "email",
+  "personalEmail",
+  "gsuiteId",
+  "firstName",
+  "middleName",
+  "lastName",
+  "dob",
+  "gender",
+  "bloodGroup",
+  "phone",
+  "year",
+  "department",
+  "division",
+  "rollNumber",
+  "addressLine1",
+  "addressLine2",
+  "addressLine3",
+  "pincode",
+  "city",
+  "railwayStation",
+  "fatherName",
+  "fatherAge",
+  "fatherOccupation",
+  "motherName",
+  "motherAge",
+  "motherOccupation",
+  "motherOccupationOther",
+  "parentContact",
+  "hasSiblings",
+  "siblingCount",
+  "rotaractYear",
+  "hobbies",
+  "helpWith",
+  "playSports",
+  "sportsAchievement",
+  "culturalActivities",
+  "culturalAchievement",
+  "paymentMethod",
+  "receiptUrl",
+  "eventId",
+  "eventName",
+];
 
-// Global Authentication Middleware (Attaches req.user if Bearer token present)
-app.use(verifyAuth);
+export function sanitizeMembershipRegistration(raw = {}) {
+  const clean = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return clean;
+  for (const field of MEMBERSHIP_ALLOWED_FIELDS) {
+    if (raw[field] !== undefined) {
+      clean[field] = raw[field];
+    }
+  }
+  return clean;
+}
+
+const sanitizeUserProfile = (user) => ({
+  uid: user.uid,
+  email: user.email || "",
+  emailVerified: Boolean(user.emailVerified),
+  name: user.name || "",
+  position: user.position || "GBM",
+  roles: Array.isArray(user.roles) ? user.roles : ["MEMBER"],
+  assignedAvenues: Array.isArray(user.assignedAvenues) ? user.assignedAvenues : [],
+  memberId: user.memberId || null,
+  membershipStatus: user.membershipStatus || "NONE",
+  isActiveMember: isActiveMember(user),
+  permissions: expandUserPermissions(user),
+});
+
+const pickPrefillFromWebDoc = (data, fallbackEmail = "") => ({
+  firstName: data.firstName || "",
+  lastName: data.lastName || "",
+  email: data.email || fallbackEmail || "",
+  phone: data.phone || "",
+  department: data.department || "",
+  year: data.year || "",
+  division: data.division || "",
+  rollNumber: data.rollNumber || "",
+});
+
+const pickPrefillFromLegacyDoc = (data, fallbackEmail = "") => ({
+  firstName: data["First Name"] || "",
+  lastName: data["Last Name"] || "",
+  email: data["Email"] || data["email"] || fallbackEmail || "",
+  phone: data["Mobile Number"] || data["Mobile"] || data["Phone"] || "",
+  department: data["Department"] || data["Branch"] || "",
+  year: data["Year"] || data["Year of Study"] || "",
+  division: data["Division"] || "",
+  rollNumber: data["Roll Number"] || data["Roll No"] || "",
+});
+
+export function createApp(deps = {}) {
+  const db = deps.db !== undefined ? deps.db : defaultDb;
+  const firebaseAuth =
+    deps.auth !== undefined
+      ? deps.auth
+      : deps.firebaseAuth !== undefined
+      ? deps.firebaseAuth
+      : defaultFirebaseAuth;
+  const fetchImpl = deps.fetchImpl || fetch;
+  const env = deps.env || process.env;
+  const FieldValue = deps.fieldValue || DefaultFieldValue;
+
+  const registrationService =
+    deps.registrationService ||
+    (deps.db !== undefined || deps.fetchImpl !== undefined || deps.env !== undefined
+      ? createRegistrationService({ db, env, fetchImpl })
+      : { submitRegistration: defaultSubmitRegistration, getEventCounts: defaultGetEventCounts });
+  const submitRegistration = deps.submitRegistration || registrationService.submitRegistration;
+  const getEventCounts = deps.getEventCounts || registrationService.getEventCounts;
+
+  const saaFineService =
+    deps.saaFineService ||
+    (deps.db !== undefined
+      ? createSaaFineService({ db })
+      : {
+          readSaaFine: defaultReadSaaFine,
+          appendSaaFine: defaultAppendSaaFine,
+          updateSaaFine: defaultUpdateSaaFine,
+          markSaaFinePaid: defaultMarkSaaFinePaid,
+          deleteSaaFine: defaultDeleteSaaFine,
+        });
+  const { readSaaFine, appendSaaFine, updateSaaFine, markSaaFinePaid, deleteSaaFine } = saaFineService;
+
+  const eventsService =
+    deps.eventsService ||
+    (deps.db !== undefined || deps.fetchImpl !== undefined || deps.env !== undefined
+      ? createEventsService({ db, env, fetchImpl })
+      : {
+          getAllEvents: defaultGetAllEvents,
+          getEvent: defaultGetEvent,
+          toggleEvent: defaultToggleEvent,
+          deleteEvent: defaultDeleteEvent,
+          createEvent: defaultCreateEvent,
+          editEvent: defaultEditEvent,
+        });
+  const { getAllEvents, getEvent, toggleEvent, deleteEvent, createEvent, editEvent } = eventsService;
+
+  const rolesService =
+    deps.rolesService ||
+    (deps.db !== undefined || deps.auth !== undefined || deps.firebaseAuth !== undefined
+      ? createRolesService({ auth: firebaseAuth, db })
+      : { getAllUsers: defaultGetAllUsers, assignPosition: defaultAssignPosition });
+  const { getAllUsers, assignPosition } = rolesService;
+
+  const getCache = deps.getCache || defaultGetCache;
+  const setCache = deps.setCache || defaultSetCache;
+  const invalidateCache = deps.invalidateCache || defaultInvalidateCache;
+  const getCacheStats = deps.getCacheStats || defaultGetCacheStats;
+
+  const { verifyAuth, requireAuth, requireActiveMember, requirePermission } =
+    deps.authMiddleware ||
+    (deps.db !== undefined || deps.auth !== undefined || deps.firebaseAuth !== undefined
+      ? createAuthMiddleware({ auth: firebaseAuth, db })
+      : {
+          verifyAuth: defaultVerifyAuth,
+          requireAuth: defaultRequireAuth,
+          requireActiveMember: defaultRequireActiveMember,
+          requirePermission: defaultRequirePermission,
+        });
+
+  const memberIdentityService =
+    deps.memberIdentityService ||
+    createMemberIdentityService({
+      db,
+      auth: firebaseAuth,
+      env,
+      mailer: deps.mailer || { sendMemberOtpEmail, sendMemberAlreadyActiveNoticeEmail },
+      invalidateCache,
+      otpGenerator: deps.otpGenerator,
+      nowFn: deps.nowFn,
+    });
+  const internalSyncSeenNonces = new Map();
+
+  const allowedOrigins = deps.allowedOrigins || getAllowedOrigins(env);
+  const rateLimits = deps.rateLimitConfig || {};
+
+  const app = express();
+  app.set("trust proxy", 1);
+
+  // Security Headers (Helmet)
+  app.use(
+    helmet({
+      contentSecurityPolicy: {
+        directives: {
+          defaultSrc: ["'none'"],
+          frameAncestors: ["'none'"],
+        },
+      },
+      crossOriginResourcePolicy: { policy: "same-site" },
+      frameguard: { action: "deny" },
+      hsts: { maxAge: 31536000, includeSubDomains: true },
+      referrerPolicy: { policy: "strict-origin-when-cross-origin" },
+    })
+  );
+
+  // Strict CORS Allowlist (rejects unknown browser origins with 403)
+  app.use(
+    cors({
+      origin(origin, callback) {
+        if (!origin) return callback(null, true);
+        if (allowedOrigins.includes(origin)) {
+          return callback(null, true);
+        }
+        const err = new Error("Origin not allowed by CORS policy.");
+        err.statusCode = 403;
+        return callback(err);
+      },
+      credentials: true,
+      methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+      allowedHeaders: ["Content-Type", "Authorization"],
+    })
+  );
+
+  // Explicit Request Body Size Limits
+  const bodyLimit = deps.bodyLimit || env.REQUEST_BODY_LIMIT || "64kb";
+  app.use(express.json({ limit: bodyLimit }));
+  app.use(express.urlencoded({ extended: true, limit: bodyLimit }));
+
+  // Endpoint-Appropriate Rate Limiting
+  const makeLimiter = (defaults, override = {}) =>
+    rateLimit({
+      standardHeaders: "draft-7",
+      legacyHeaders: false,
+      message: { error: "Too many requests. Please try again later." },
+      ...defaults,
+      ...override,
+    });
+
+  const globalLimiter = makeLimiter(
+    { windowMs: 15 * 60 * 1000, max: 300 },
+    rateLimits.global
+  );
+  const publicWriteLimiter = makeLimiter(
+    { windowMs: 15 * 60 * 1000, max: 20 },
+    rateLimits.publicWrite
+  );
+  const sensitiveApiLimiter = makeLimiter(
+    { windowMs: 15 * 60 * 1000, max: 60 },
+    rateLimits.sensitiveApi
+  );
+  const otpLimiter = makeLimiter(
+    { windowMs: 15 * 60 * 1000, max: 12 },
+    rateLimits.otp
+  );
+
+  app.use(globalLimiter);
+  app.use(
+    [
+      "/api/auth",
+      "/api/admin",
+      "/api/members/prefill",
+      "/api/attendance",
+      "/getSaaFine",
+      "/addSaaFine",
+      "/updateSaaFine",
+      "/deleteSaaFine",
+      "/getFinanceLedger",
+      "/addFinanceEntry",
+      "/getContactUs",
+    ],
+    sensitiveApiLimiter
+  );
+  app.post(
+    [
+      "/api/events/:id/register",
+      "/api/members/register",
+      "/addContactUs",
+      "/addFeedBack",
+    ],
+    publicWriteLimiter
+  );
+
+  // Global Authentication Middleware (Attaches req.user if Bearer token present)
+  app.use(verifyAuth);
+
+  // Public rate-limited Member Activation endpoints (strictly roster-gated; mounted before /api/auth requireAuth)
+  app.post("/api/auth/member/request-otp", otpLimiter, async (req, res) => {
+    try {
+      const { email } = parseWithZod(MemberOtpRequestSchema, req.body);
+      const result = await memberIdentityService.requestMemberOtp({ email });
+      res.json(result);
+    } catch (error) {
+      if (error.statusCode === 400 || error.statusCode === 429) {
+        return res.status(error.statusCode).json({ error: error.message });
+      }
+      console.error("Error requesting member OTP:", error);
+      res.status(500).json({ error: "Failed to process verification request." });
+    }
+  });
+
+  app.post("/api/auth/member/activate", otpLimiter, async (req, res) => {
+    try {
+      const parsed = parseWithZod(MemberActivateSchema, req.body);
+      const result = await memberIdentityService.activateMemberAccount(parsed);
+      res.json(result);
+    } catch (error) {
+      if (error.statusCode && error.statusCode >= 400 && error.statusCode < 500) {
+        return res.status(error.statusCode).json({ error: error.message });
+      }
+      if (error.statusCode === 503) {
+        return res.status(503).json({ error: error.message });
+      }
+      console.error("Error activating member account:", error);
+      res.status(500).json({ error: "Failed to activate member account." });
+    }
+  });
+
+  // HMAC-Signed Internal Apps Script Sync for Approved Membership Sheet Roster
+  app.post("/api/internal/members/sync", async (req, res) => {
+    try {
+      const hmacSecret = String(env.APPS_SCRIPT_HMAC_SECRET || "").trim();
+      const memSecret = String(env.APPS_SCRIPT_MEMBERSHIP_SECRET || "").trim();
+      if (!hmacSecret || !memSecret) {
+        return res.status(503).json({ error: "Server integration secrets not configured." });
+      }
+
+      const check = verifySignedAppsScriptEnvelope(req.body, {
+        hmacSecret,
+        seenNonces: internalSyncSeenNonces,
+      });
+      if (!check.ok) {
+        return res.status(401).json({ error: `Unauthorized sync signature (${check.reason}).` });
+      }
+
+      const parsed = parseWithZod(MemberSyncSchema, check.payload);
+      const providedBuf = Buffer.from(String(parsed.membershipSecret || ""), "utf8");
+      const expectedBuf = Buffer.from(memSecret, "utf8");
+      if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
+        return res.status(401).json({ error: "Unauthorized membership sync secret." });
+      }
+
+      const opId = parsed._operationId || "";
+      if (opId && db) {
+        const opRef = db.collection("idempotency_keys").doc(`memsync_${crypto.createHash("sha256").update(opId).digest("hex").slice(0, 24)}`);
+        const existingOp = await opRef.get();
+        if (existingOp.exists) {
+          return res.json({ ...(existingOp.data()?.response || {}), deduplicated: true });
+        }
+        const summary = await memberIdentityService.syncMembersFromSheet({ members: parsed.members });
+        const response = { ok: true, ...summary };
+        await opRef.set({ opId, response, createdAt: new Date().toISOString() });
+        return res.json(response);
+      }
+
+      const summary = await memberIdentityService.syncMembersFromSheet({ members: parsed.members });
+      res.json({ ok: true, ...summary });
+    } catch (error) {
+      if (error.statusCode === 400) {
+        return res.status(400).json({ error: error.message });
+      }
+      console.error("Error syncing membership roster:", error);
+      res.status(500).json({ error: "Failed to synchronize members." });
+    }
+  });
+
+  // Default-Deny Authentication Boundary on Admin, Member Portal & Auth namespaces
+  app.use("/api/admin", requireAuth);
+  app.use("/api/auth", requireAuth);
+  app.use("/api/member", requireActiveMember);
+
+  // ACTIVE MEMBER PORTAL ENDPOINTS (requireActiveMember enforces ACTIVE status + memberId)
+  app.get("/api/member/dashboard", async (req, res) => {
+    try {
+      const data = await memberIdentityService.getMemberDashboard({ user: req.user });
+      res.json(data);
+    } catch (error) {
+      if (error.statusCode === 403) {
+        return res.status(403).json({ error: error.message });
+      }
+      console.error("Error loading member dashboard:", error);
+      res.status(500).json({ error: "Failed to load member dashboard." });
+    }
+  });
+
+  app.get("/api/member/attendance", async (req, res) => {
+    try {
+      const data = await memberIdentityService.getMemberAttendance({ user: req.user });
+      res.json(data);
+    } catch (error) {
+      if (error.statusCode === 403) {
+        return res.status(403).json({ error: error.message });
+      }
+      console.error("Error loading member attendance:", error);
+      res.status(500).json({ error: "Failed to load member attendance." });
+    }
+  });
+
+  app.get("/api/member/roster-search", async (req, res) => {
+    try {
+      const data = await memberIdentityService.searchActiveMembers({ query: req.query.q });
+      res.json(data);
+    } catch (error) {
+      console.error("Error searching member roster:", error);
+      res.status(500).json({ error: "Failed to search members." });
+    }
+  });
 
 // Base Health Endpoint
 app.get("/", (req, res) => {
@@ -42,7 +497,7 @@ app.get("/", (req, res) => {
  */
 app.get("/api/auth/me", requireAuth, (req, res) => {
   res.json({
-    user: req.user,
+    user: sanitizeUserProfile(req.user),
   });
 });
 
@@ -52,13 +507,13 @@ app.get("/api/auth/me", requireAuth, (req, res) => {
 
 // ADMIN: Get current user profile
 app.get("/api/admin/me", requireAuth, (req, res) => {
-  res.json({ user: req.user });
+  res.json({ user: sanitizeUserProfile(req.user) });
 });
 
 // ADMIN: Get all users
 app.get(
   "/api/admin/users",
-  requirePermission({ isMasterAdminOnly: true }),
+  requirePermission({ permission: PERMISSIONS.ROLES_MANAGE }),
   async (req, res) => {
     try {
       const users = await getAllUsers();
@@ -73,16 +528,19 @@ app.get(
 // ADMIN: Assign position
 app.post(
   "/api/admin/assign-position",
-  requirePermission({ isMasterAdminOnly: true }),
+  requirePermission({ permission: PERMISSIONS.ROLES_MANAGE }),
   async (req, res) => {
     try {
-      const { targetUid, newPosition, roles } = req.body;
-      if (!targetUid || !newPosition) {
-        return res.status(400).json({ error: "Missing required fields" });
-      }
-      const result = await assignPosition(targetUid, newPosition, roles);
+      const parsed = parseWithZod(AssignPositionSchema, req.body);
+      const result = await assignPosition(parsed.targetUid, parsed.newPosition, parsed.roles, {
+        uid: req.user.uid,
+        email: req.user.email || "",
+      });
       res.json(result);
     } catch (error) {
+      if (error.statusCode === 400 || error.statusCode === 404) {
+        return res.status(error.statusCode).json({ error: error.message });
+      }
       console.error("Error assigning position:", error);
       res.status(500).json({ error: "Failed to assign position." });
     }
@@ -96,7 +554,7 @@ app.post(
 // READ SaaFine Ledger (Strictly SAA & PRESIDENT only; NO CPF, NO OTHERS)
 app.get(
   "/getSaaFine",
-  requirePermission({ isSaaOnly: true }),
+  requirePermission({ permission: PERMISSIONS.SAA_FINES_READ }),
   async (req, res) => {
     try {
       const cached = getCache("saafine");
@@ -114,41 +572,43 @@ app.get(
 // ADD SaaFine (Strictly SAA & PRESIDENT only)
 app.post(
   "/addSaaFine",
-  requirePermission({ isSaaOnly: true }),
+  requirePermission({ permission: PERMISSIONS.SAA_FINES_WRITE }),
   async (req, res) => {
     try {
-      const { id, name, date, baseAmount, surcharge, paymentDeadline, reason, mail, status } = req.body;
-      const fineId = id || Math.floor(Math.random() * 100000);
-      
+      const parsed = parseWithZod(SaaFineCreateSchema, req.body);
+      const fineId = parsed.id ? String(parsed.id) : String(crypto.randomInt(100000, 999999));
+
       const newRecord = {
         id: fineId,
-        name,
-        date: date || new Date().toISOString().split("T")[0],
-        baseAmount,
-        surcharge,
-        paymentDeadline,
-        reason,
-        mail,
-        status: status || "UNPAID",
+        name: parsed.name,
+        date: parsed.date || new Date().toISOString().split("T")[0],
+        baseAmount: parsed.baseAmount,
+        surcharge: parsed.surcharge,
+        paymentDeadline: parsed.paymentDeadline,
+        reason: parsed.reason,
+        mail: parsed.mail,
+        status: parsed.status,
       };
 
       const result = await appendSaaFine(newRecord);
       invalidateCache("saafine");
 
-      // Trigger Email Notification in background
-      if (mail) {
+      if (newRecord.mail) {
         sendFineIssuedEmail({
-          to: mail,
-          name,
-          baseAmount: Number(baseAmount) || 50,
-          surcharge: Number(surcharge) || 25,
-          paymentDeadline,
-          reason
+          to: newRecord.mail,
+          name: newRecord.name,
+          baseAmount: newRecord.baseAmount,
+          surcharge: newRecord.surcharge,
+          paymentDeadline: newRecord.paymentDeadline,
+          reason: newRecord.reason,
         });
       }
 
-      res.json({ message: "SaaFine added successfully and email dispatched", result });
+      res.json({ message: "SaaFine added successfully and email dispatched", id: fineId, result });
     } catch (err) {
+      if (err.statusCode === 400) {
+        return res.status(400).json({ error: err.message });
+      }
       console.error(err);
       res.status(500).json({ error: "Failed to append SaaFine data." });
     }
@@ -158,18 +618,21 @@ app.post(
 // UPDATE SaaFine Status (Strictly SAA & PRESIDENT only)
 app.put(
   "/updateSaaFine/:id",
-  requirePermission({ isSaaOnly: true }),
+  requirePermission({ permission: PERMISSIONS.SAA_FINES_WRITE }),
   async (req, res) => {
     try {
       const id = req.params.id;
-      const updatedValues = req.body; // { name, date, baseAmount, surcharge, paymentDeadline, reason, mail, status }
-      
+      const updatedValues = parseWithZod(SaaFineUpdateSchema, req.body);
+
       const result = await updateSaaFine(id, updatedValues);
       invalidateCache("saafine");
 
       if (!result) return res.status(404).json({ error: "SaaFine ID not found." });
       res.json({ message: "SaaFine updated successfully", result });
     } catch (err) {
+      if (err.statusCode === 400) {
+        return res.status(400).json({ error: err.message });
+      }
       console.error(err);
       res.status(500).json({ error: "Failed to update SaaFine data." });
     }
@@ -179,28 +642,36 @@ app.put(
 // MARK AS PAID & SEND RECEIPT
 app.post(
   "/api/admin/saafine/:id/pay",
-  requirePermission({ isSaaOnly: true }),
+  requirePermission({ permission: PERMISSIONS.SAA_FINES_WRITE }),
   async (req, res) => {
     try {
       const id = req.params.id;
-      const { totalPaid, mail, name, reason } = req.body;
-      
-      // Update status to PAID and save totalPaid
-      await updateSaaFine(id, { status: "PAID", totalPaid });
+      const parsed = parseWithZod(SaaFinePaySchema, req.body || {});
+
+      const paidRecord = await markSaaFinePaid(id, {
+        totalPaid: parsed.totalPaid,
+        actor: { uid: req.user.uid, email: req.user.email || "" },
+      });
       invalidateCache("saafine");
 
-      // Send Receipt Email
-      if (mail) {
+      // Send Receipt Email strictly using authoritative DB fields
+      if (paidRecord.mail) {
         sendFineReceiptEmail({
-          to: mail,
-          name,
-          reason,
-          totalPaid
+          to: paidRecord.mail,
+          name: paidRecord.name,
+          reason: paidRecord.reason,
+          totalPaid: paidRecord.totalPaid,
         });
       }
 
-      res.json({ message: "Marked as paid and receipt sent" });
+      res.json({
+        message: "Marked as paid and receipt sent",
+        totalPaid: paidRecord.totalPaid,
+      });
     } catch (err) {
+      if (err.statusCode === 400 || err.statusCode === 404 || err.statusCode === 409) {
+        return res.status(err.statusCode).json({ error: err.message });
+      }
       console.error(err);
       res.status(500).json({ error: "Failed to mark as paid." });
     }
@@ -210,7 +681,7 @@ app.post(
 // DELETE SaaFine Record (Strictly SAA & PRESIDENT only)
 app.delete(
   "/deleteSaaFine/:id",
-  requirePermission({ isSaaOnly: true }),
+  requirePermission({ permission: PERMISSIONS.SAA_FINES_WRITE }),
   async (req, res) => {
     try {
       const id = req.params.id;
@@ -231,7 +702,7 @@ app.delete(
 // READ Finance Ledger (Strictly CPF & PRESIDENT only; NO SAA, NO OTHERS)
 app.get(
   "/getFinanceLedger",
-  requirePermission({ isFinanceOnly: true }),
+  requirePermission({ permission: PERMISSIONS.FINANCE_READ }),
   async (req, res) => {
     try {
       if (!db) return res.status(500).json({ error: "Firestore backup unavailable." });
@@ -247,22 +718,20 @@ app.get(
 // ADD Finance Entry (Strictly CPF & PRESIDENT only)
 app.post(
   "/addFinanceEntry",
-  requirePermission({ isFinanceOnly: true }),
+  requirePermission({ permission: PERMISSIONS.FINANCE_WRITE }),
   async (req, res) => {
     try {
-      const { title, type, amount, avenue, description } = req.body;
-      if (!title || !amount) {
-        return res.status(400).json({ error: "Title and amount are required." });
-      }
+      const parsed = parseWithZod(FinanceEntrySchema, req.body);
 
       if (!db) return res.status(500).json({ error: "Firestore backup unavailable." });
 
       const entry = {
-        title,
-        type: type || "EXPENSE", // INCOME or EXPENSE
-        amount: Number(amount),
-        avenue: avenue || "GENERAL",
-        description: description || "",
+        title: parsed.title,
+        type: parsed.type,
+        amount: parsed.amount,
+        avenue: parsed.avenue || "GENERAL",
+        description: parsed.description || "",
+        createdByUid: req.user.uid,
         createdBy: req.user.email,
         createdAt: new Date().toISOString(),
       };
@@ -270,6 +739,9 @@ app.post(
       const docRef = await db.collection("finance").add(entry);
       res.json({ message: "Finance entry recorded successfully", id: docRef.id, entry });
     } catch (err) {
+      if (err.statusCode === 400) {
+        return res.status(400).json({ error: err.message });
+      }
       res.status(500).json({ error: "Failed to record finance entry." });
     }
   }
@@ -279,13 +751,63 @@ app.post(
 /*                           HRD DASHBOARD                                    */
 /* -------------------------------------------------------------------------- */
 
+// ADMIN: Get Secretary Attendance & Hours Publication Visibility Settings
+app.get(
+  "/api/admin/attendance-visibility",
+  requirePermission({ permission: PERMISSIONS.ATTENDANCE_VISIBILITY_MANAGE }),
+  async (req, res) => {
+    try {
+      const settings = await memberIdentityService.getAttendanceVisibility();
+      res.json(settings);
+    } catch (error) {
+      console.error("Error fetching attendance visibility settings:", error);
+      res.status(500).json({ error: "Failed to fetch visibility settings." });
+    }
+  }
+);
+
+// ADMIN: Update Secretary Attendance & Hours Publication Visibility Settings (Confirmation-Guarded + Audited)
+app.put(
+  "/api/admin/attendance-visibility",
+  requirePermission({ permission: PERMISSIONS.ATTENDANCE_VISIBILITY_MANAGE }),
+  async (req, res) => {
+    try {
+      const parsed = parseWithZod(AttendanceVisibilityUpdateSchema, req.body);
+      const updated = await memberIdentityService.updateAttendanceVisibility({
+        ...parsed,
+        actor: req.user,
+      });
+      res.json(updated);
+    } catch (error) {
+      if (error.statusCode === 400) {
+        return res.status(400).json({ error: error.message });
+      }
+      console.error("Error updating attendance visibility settings:", error);
+      res.status(500).json({ error: "Failed to update visibility settings." });
+    }
+  }
+);
+
 // READ Attendance Log Report (Restricted to PRESIDENT, SECRETARY, SAA, CP_HRD)
 app.get(
   "/api/admin/hrd-report",
-  requirePermission({ allowedPositions: ["PRESIDENT", "SECRETARY", "SAA", "CP_HRD"] }),
+  requirePermission({ permission: PERMISSIONS.HRD_READ }),
   async (req, res) => {
     try {
       const reportData = await getHrdReport();
+      const canViewPhone =
+        req.user.position === "PRESIDENT" ||
+        req.user.position === "SECRETARY" ||
+        req.user.position === "CP_HRD" ||
+        (Array.isArray(req.user.roles) &&
+          (req.user.roles.includes("MASTER_ADMIN") || req.user.roles.includes("SECRETARY")));
+
+      if (!canViewPhone && reportData && Array.isArray(reportData.report)) {
+        return res.json({
+          ...reportData,
+          report: reportData.report.map(({ phone: _omitted, ...rest }) => rest),
+        });
+      }
       res.json(reportData);
     } catch (error) {
       console.error("Error fetching HRD report:", error);
@@ -301,7 +823,7 @@ app.get(
 // READ ContactUs submissions (Restricted to Executive Council & PR)
 app.get(
   "/getContactUs",
-  requirePermission({ allowedPositions: ["SECRETARY", "JOINT_SECRETARY", "VICE_PRESIDENT", "PR_HEAD"] }),
+  requirePermission({ permission: PERMISSIONS.CONTACT_READ }),
   async (req, res) => {
     try {
       const contacts = await readContactUs();
@@ -312,22 +834,25 @@ app.get(
   }
 );
 
-// PUBLIC submit ContactUs (Dual-Synced to Sheets + Firestore)
+// PUBLIC submit ContactUs (Zod validated, persisted to Firestore)
 app.post("/addContactUs", async (req, res) => {
   try {
-    const { id, firstname, lastname, mail, phno, message } = req.body;
-    const contactId = id || Math.floor(Math.random() * 100000);
+    const parsed = parseWithZod(ContactUsSchema, req.body);
+    const contactId = parsed.id ? String(parsed.id) : String(crypto.randomInt(100000, 999999));
 
     const result = await appendDataContactUs([
       contactId,
-      firstname,
-      lastname,
-      mail,
-      phno,
-      message,
+      parsed.firstname,
+      parsed.lastname,
+      parsed.mail,
+      parsed.phno,
+      parsed.message,
     ]);
     res.json({ message: "Contact inquiry submitted successfully", result });
   } catch (error) {
+    if (error.statusCode === 400) {
+      return res.status(400).json({ error: error.message });
+    }
     res.status(500).json({ error: "Failed to append ContactUs data." });
   }
 });
@@ -351,10 +876,13 @@ app.get("/api/events", async (req, res) => {
   }
 });
 
-// PUBLIC: Get a single event by ID
+// PUBLIC: Get a single active event by ID (inactive/draft events require EVENTS_MANAGE)
 app.get("/api/events/:id", async (req, res) => {
   try {
     const event = await getEvent(req.params.id);
+    if (event.isActive !== true && !hasPermission(req.user, PERMISSIONS.EVENTS_MANAGE)) {
+      return res.status(404).json({ error: "Event not found" });
+    }
     res.json(event);
   } catch (error) {
     if (error.message === "Event not found") {
@@ -368,7 +896,7 @@ app.get("/api/events/:id", async (req, res) => {
 // ADMIN: Get all events (including inactive & past)
 app.get(
   "/api/admin/events",
-  requirePermission({ allowedPositions: ["PRESIDENT", "SECRETARY", "JOINT_SECRETARY", "VICE_PRESIDENT"] }),
+  requirePermission({ permission: PERMISSIONS.EVENTS_MANAGE }),
   async (req, res) => {
     try {
       const cached = getCache("eventsAdmin");
@@ -387,13 +915,16 @@ app.get(
 // ADMIN: Toggle Event Active Status
 app.post(
   "/api/admin/events/:id/toggle",
-  requirePermission({ allowedPositions: ["PRESIDENT", "SECRETARY", "JOINT_SECRETARY", "VICE_PRESIDENT"] }),
+  requirePermission({ permission: PERMISSIONS.EVENTS_MANAGE }),
   async (req, res) => {
     try {
       const result = await toggleEvent(req.params.id);
       invalidateCache("eventsPublic", "eventsAdmin", "attendanceMembers");
       res.json(result);
     } catch (error) {
+      if (error.message === "Event not found") {
+        return res.status(404).json({ error: "Event not found" });
+      }
       console.error("Error toggling event:", error);
       res.status(500).json({ error: "Failed to toggle event status." });
     }
@@ -403,13 +934,16 @@ app.post(
 // ADMIN: Delete (Deactivate) Event
 app.delete(
   "/api/admin/events/:id",
-  requirePermission({ allowedPositions: ["PRESIDENT", "SECRETARY", "JOINT_SECRETARY", "VICE_PRESIDENT"] }),
+  requirePermission({ permission: PERMISSIONS.EVENTS_MANAGE }),
   async (req, res) => {
     try {
       const result = await deleteEvent(req.params.id);
       invalidateCache("eventsPublic", "eventsAdmin", "attendanceMembers");
       res.json(result);
     } catch (error) {
+      if (error.message === "Event not found") {
+        return res.status(404).json({ error: "Event not found" });
+      }
       console.error("Error deleting event:", error);
       res.status(500).json({ error: "Failed to delete event." });
     }
@@ -419,7 +953,7 @@ app.delete(
 // ADMIN: Get Event Registration Counts
 app.get(
   "/api/admin/events/counts",
-  requirePermission({ allowedPositions: ["PRESIDENT", "SECRETARY", "JOINT_SECRETARY", "VICE_PRESIDENT"] }),
+  requirePermission({ permission: PERMISSIONS.EVENTS_MANAGE }),
   async (req, res) => {
     try {
       const cached = getCache("eventCounts");
@@ -435,74 +969,181 @@ app.get(
   }
 );
 
-// ADMIN: Create Event (Dual-Sync to Firestore & Apps Script)
+// ADMIN: Create Event (Zod validated, Dual-Sync to Firestore & Outbox Apps Script)
 app.post(
   "/api/admin/events",
-  requirePermission({ allowedPositions: ["PRESIDENT", "SECRETARY", "JOINT_SECRETARY", "VICE_PRESIDENT"] }),
+  requirePermission({ permission: PERMISSIONS.EVENTS_MANAGE }),
   async (req, res) => {
     try {
-      const data = await createEvent(req.body);
+      const parsed = parseWithZod(EventCreateSchema, req.body);
+      const data = await createEvent(parsed);
       invalidateCache("eventsPublic", "eventsAdmin", "attendanceMembers");
       res.json(data);
     } catch (error) {
+      if (error.statusCode === 400) {
+        return res.status(400).json({ error: error.message });
+      }
       console.error("Error creating event:", error);
       res.status(500).json({ error: "Failed to create event." });
     }
   }
 );
 
-// ADMIN: Edit Event (Dual-Sync to Firestore & Apps Script)
+// ADMIN: Edit Event (Zod validated, Dual-Sync to Firestore & Outbox Apps Script)
 app.put(
   "/api/admin/events/:id",
-  requirePermission({ allowedPositions: ["PRESIDENT", "SECRETARY", "JOINT_SECRETARY", "VICE_PRESIDENT"] }),
+  requirePermission({ permission: PERMISSIONS.EVENTS_MANAGE }),
   async (req, res) => {
     try {
-      const data = await editEvent(req.params.id, req.body);
+      const parsed = parseWithZod(EventUpdateSchema, req.body);
+      const data = await editEvent(req.params.id, parsed);
       invalidateCache("eventsPublic", "eventsAdmin", "attendanceMembers");
       res.json(data);
     } catch (error) {
+      if (error.statusCode === 400) {
+        return res.status(400).json({ error: error.message });
+      }
+      if (error.message === "Event not found") {
+        return res.status(404).json({ error: "Event not found" });
+      }
       console.error("Error editing event:", error);
       res.status(500).json({ error: "Failed to edit event." });
     }
   }
 );
 
-// PUBLIC: Submit Event Registration (Dual-Sync to Firestore & Apps Script)
+// PUBLIC: Submit Event Registration (Atomic Transaction + Server Pricing + Outbox Sync)
 app.post("/api/events/:id/register", async (req, res) => {
   try {
-    const data = await submitRegistration(req.params.id, req.body);
+    const headerIdemKey = req.get("Idempotency-Key") || null;
+    const data = await submitRegistration(req.params.id, req.body, {
+      headerIdempotencyKey: headerIdemKey,
+      authenticatedUser: req.user,
+    });
     invalidateCache("eventCounts");
     res.json(data);
   } catch (error) {
+    if (error.message === "Event not found") {
+      return res.status(404).json({ error: "Event not found" });
+    }
+    if (error.statusCode === 400 || error.statusCode === 409) {
+      return res.status(error.statusCode).json({
+        error: error.message,
+        ...(error.reason ? { reason: error.reason } : {}),
+      });
+    }
     console.error("Error submitting registration:", error);
     res.status(500).json({ error: "Failed to submit registration." });
   }
 });
 
-// PUBLIC: Submit Member Registration (Dual-Sync to Firestore & Apps Script)
+// PUBLIC: Submit Member Registration (Zod Allowlist, Atomic Deduplication/Idempotency, Outbox Sync)
 app.post("/api/members/register", async (req, res) => {
   try {
-    const { db } = await import("./SRC/firebase.js");
     if (!db) throw new Error("Firestore database is not initialized.");
 
-    // 1. Save directly to Firebase (using the collection specific to Web Registrations)
-    const memberRef = db.collection("membersWebRegi").doc();
+    const safePayload = parseWithZod(MemberRegistrationSchema, req.body);
+    const idempotencyKey =
+      safePayload.idempotencyKey || String(req.get("Idempotency-Key") || "").trim();
+    const rawPrimaryEmail =
+      safePayload.email ||
+      safePayload.personalEmail ||
+      (!/^n\/?a$/i.test(safePayload.gsuiteId || "") ? safePayload.gsuiteId : "");
+    const normalizedEmail = String(rawPrimaryEmail || "").trim().toLowerCase();
+    const dedupDocId = crypto.createHash("sha256").update(normalizedEmail).digest("hex").slice(0, 24);
+
+    const entryData = { ...safePayload };
+    delete entryData.idempotencyKey;
+    const nowIso = new Date().toISOString();
     const entry = {
-      ...req.body,
-      createdAt: new Date().toISOString()
+      ...entryData,
+      email: normalizedEmail,
+      createdAt: nowIso,
     };
-    await memberRef.set(entry);
+
+    const payloadHash = crypto
+      .createHash("sha256")
+      .update(canonicalJsonStringify(entryData))
+      .digest("hex");
+
+    const dedupRef = db.collection("member_dedup").doc(dedupDocId);
+    const idemRef = idempotencyKey
+      ? db
+          .collection("idempotency_keys")
+          .doc(`mem_${crypto.createHash("sha256").update(idempotencyKey).digest("hex").slice(0, 24)}`)
+      : null;
+
+    const txResult = await db.runTransaction(async (tx) => {
+      if (idemRef) {
+        const idemSnap = await tx.get(idemRef);
+        if (idemSnap.exists) {
+          const prev = idemSnap.data() || {};
+          if (prev.payloadHash !== payloadHash) {
+            const err = new Error("Idempotency key already used with different membership payload.");
+            err.statusCode = 409;
+            throw err;
+          }
+          return { replayed: true, response: prev.response };
+        }
+      }
+
+      const dedupSnap = await tx.get(dedupRef);
+      if (dedupSnap.exists) {
+        const err = new Error("A membership registration with this email already exists.");
+        err.statusCode = 409;
+        err.reason = "DUPLICATE_MEMBERSHIP";
+        throw err;
+      }
+
+      const memberRef = db.collection("membersWebRegi").doc();
+      const responsePayload = {
+        success: true,
+        message: "Membership registration submitted successfully.",
+        registrationId: memberRef.id,
+      };
+
+      tx.set(memberRef, entry);
+      tx.set(dedupRef, { email: normalizedEmail, registrationId: memberRef.id, createdAt: nowIso });
+      if (idemRef) {
+        tx.set(idemRef, { payloadHash, response: responsePayload, createdAt: nowIso });
+      }
+      const { outboxId } = stageOutboxInTransaction({
+        tx,
+        db,
+        operationType: "membership_registration",
+        entityId: memberRef.id,
+        urlEnvName: "APPS_SCRIPT_MEMBERSHIP_URL",
+        secretEnvName: "APPS_SCRIPT_MEMBERSHIP_SECRET",
+        secretFieldName: "membershipSecret",
+        payload: { ...entryData, email: normalizedEmail, registrationId: memberRef.id },
+        nowIso,
+      });
+
+      return { replayed: false, registrationId: memberRef.id, outboxId, response: responsePayload };
+    });
+
     invalidateCache("attendanceMembers", "membersWebRegi");
 
-    // 2. Dual-sync securely to Google Sheets in background
-    fetch(process.env.VITE_GOOGLE_APPS_SCRIPT_MEMBERSHIP_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(req.body)
-    }).catch(err => console.error("[Dual-Sync Error] Failed to sync member registration:", err.message));
+    if (!txResult.replayed) {
+      void dispatchAppsScriptSync({
+        db,
+        operationType: "membership_registration",
+        entityId: txResult.registrationId,
+        outboxId: txResult.outboxId,
+        urlEnvName: "APPS_SCRIPT_MEMBERSHIP_URL",
+        secretEnvName: "APPS_SCRIPT_MEMBERSHIP_SECRET",
+        secretFieldName: "membershipSecret",
+        payload: { ...entryData, email: normalizedEmail, registrationId: txResult.registrationId },
+        env,
+        fetchImpl,
+      });
+    }
 
-    res.json({ success: true, message: "Membership registration submitted successfully." });
+    res.json(txResult.response);
   } catch (error) {
+    if (error.statusCode === 400 || error.statusCode === 409) {
+      return res.status(error.statusCode).json({ error: error.message });
+    }
     console.error("Error submitting member registration:", error);
     res.status(500).json({ error: "Failed to submit membership registration." });
   }
@@ -512,291 +1153,479 @@ app.post("/api/members/register", async (req, res) => {
 /*                         ATTENDANCE & MEMBERSHIP                            */
 /* -------------------------------------------------------------------------- */
 
-// PUBLIC: Get members for attendance dropdown (Cached for 60 mins)
-app.get("/api/attendance/members", async (req, res) => {
-  try {
-    const cached = getCache("attendanceMembers");
-    if (cached) return res.json(cached);
+// ADMIN: Get allowlisted member directory for attendance & SAA dropdowns (Cached for 60 mins)
+app.get(
+  "/api/attendance/members",
+  requirePermission({ permission: PERMISSIONS.MEMBERS_READ_DIRECTORY }),
+  async (req, res) => {
+    try {
+      const cached = getCache("attendanceMembers");
+      if (cached) return res.json(cached);
 
-    const { db } = await import("./SRC/firebase.js");
+      if (!db) throw new Error("Firestore database is not initialized.");
 
-    // 1. Calculate Active Event
-    let activeEventStr = "";
-    const today = new Date();
-    // Convert to string format that matches Firestore (e.g. "2026-09-26")
-    const todayStr = today.toISOString().split('T')[0];
+      // 1. Calculate Active Event
+      let activeEventStr = "";
+      const today = new Date();
+      const todayStr = today.toISOString().split('T')[0];
 
-    const eventsSnap = await db.collection("events").get();
-    let closestEvent = null;
-    let smallestTimeDiff = Infinity;
-    const allEvents = [];
+      const eventsSnap = await db.collection("events").get();
+      let closestEvent = null;
+      let smallestTimeDiff = Infinity;
+      const allEvents = [];
 
-    eventsSnap.forEach(doc => {
-      const ev = doc.data();
-      if (ev.eventName) {
-        allEvents.push(ev.eventName);
-      }
-      if (ev.date) {
-        try {
-          // We parse date, ignoring time
-          const evDate = new Date(ev.date);
+      eventsSnap.forEach(doc => {
+        const ev = doc.data();
+        if (ev.eventName) {
+          allEvents.push(ev.eventName);
+        }
+        if (ev.date) {
+          try {
+            const evDate = new Date(ev.date);
+            if (isNaN(evDate.getTime())) return;
 
-          // If the date is invalid (like "M"), skip it completely so it doesn't crash
-          if (isNaN(evDate.getTime())) return;
+            const evDateStr = evDate.toISOString().split('T')[0];
 
-          const evDateStr = evDate.toISOString().split('T')[0];
-
-          if (evDateStr === todayStr) {
-            activeEventStr = ev.eventName;
-          } else {
-            // Fallback: find the most recent past event
-            const diff = today.getTime() - evDate.getTime();
-            if (diff > 0 && diff < smallestTimeDiff) {
-              smallestTimeDiff = diff;
-              closestEvent = ev.eventName;
+            if (evDateStr === todayStr) {
+              activeEventStr = ev.eventName;
+            } else {
+              const diff = today.getTime() - evDate.getTime();
+              if (diff > 0 && diff < smallestTimeDiff) {
+                smallestTimeDiff = diff;
+                closestEvent = ev.eventName;
+              }
             }
+          } catch (err) {
+            // Skip invalid event dates safely
           }
-        } catch (err) {
-          // Just silently skip any event that fails to parse
+        }
+      });
+
+      if (!activeEventStr && closestEvent) {
+        activeEventStr = closestEvent;
+      }
+
+      // 2. Fetch Home Members (strictly allowlisted minimal directory fields; no phone/rollNumber/PII)
+      const membersSnap = await db.collection("members").get();
+      const homeMembers = membersSnap.docs.map(doc => {
+        const data = doc.data();
+        const firstName = data["First Name"] || data["Name"] || "";
+        const lastName = data["Last Name"] || "";
+        const fullName = `${firstName} ${lastName}`.replace(/\s+/g, ' ').trim();
+        return {
+          name: fullName,
+          email: data["Email"] || data["email"] || "",
+          department: data["Department"] || data["Branch"] || "",
+          yearOfStudy: data["Year"] || data["Year of Study"] || "",
+          division: data["Division"] || "",
+        };
+      });
+
+      // 3. Fetch Ambassadorials (strictly allowlisted directory fields; no phone)
+      const ambaSnap = await db.collection("ambassadorials").get();
+      const ambassadorials = ambaSnap.docs.map(doc => {
+        const data = doc.data();
+        return {
+          name: data.name || data.Name || "",
+          email: data.email || data.Email || "",
+          college: data.college || data.College || "",
+        };
+      });
+
+      const responsePayload = {
+        status: "success",
+        activeEvent: activeEventStr,
+        allEvents: allEvents,
+        homeMembers: homeMembers,
+        ambassadorials: ambassadorials,
+        nonRotaractors: []
+      };
+
+      setCache("attendanceMembers", responsePayload);
+      res.json(responsePayload);
+    } catch (error) {
+      console.error("Error fetching attendance members:", error);
+      res.status(500).json({ status: "error", error: "Failed to fetch members." });
+    }
+  }
+);
+
+// AUTHENTICATED SELF-PROFILE: Fetch own allowlisted member profile via UID or verified unambiguous email
+app.post(
+  "/api/members/prefill",
+  requirePermission({ permission: PERMISSIONS.MEMBERS_READ_SELF }),
+  async (req, res) => {
+    try {
+      if (!db) throw new Error("Firestore database is not initialized.");
+
+      const requesterUid = String(req.user.uid || "").trim();
+      const requesterEmail = typeof req.user.email === "string" ? req.user.email.trim().toLowerCase() : "";
+      const emailVerified = req.user.emailVerified === true;
+
+      let newRegDocs = getCache("membersWebRegi");
+      if (!newRegDocs) {
+        const newRegSnapshot = await db.collection("membersWebRegi").get();
+        newRegDocs = newRegSnapshot.docs.map(doc => ({ _docId: doc.id, ...doc.data() }));
+        setCache("membersWebRegi", newRegDocs);
+      }
+
+      let oldRegDocs = getCache("membersOld");
+      if (!oldRegDocs) {
+        const oldRegSnapshot = await db.collection("members").get();
+        oldRegDocs = oldRegSnapshot.docs.map(doc => ({ _docId: doc.id, ...doc.data() }));
+        setCache("membersOld", oldRegDocs);
+      }
+
+      // 1. Prefer immutable Firebase UID mapping (client req.body identity fields are ignored)
+      if (requesterUid) {
+        const webUidMatches = newRegDocs.filter(
+          data => data._docId === requesterUid || data.uid === requesterUid || data.firebaseUid === requesterUid
+        );
+        if (webUidMatches.length > 1) {
+          return res.status(409).json({ found: false, error: "Ambiguous member record match." });
+        }
+        if (webUidMatches.length === 1) {
+          return res.json({ found: true, data: pickPrefillFromWebDoc(webUidMatches[0], req.user.email) });
+        }
+
+        const oldUidMatches = oldRegDocs.filter(
+          data => data._docId === requesterUid || data.uid === requesterUid || data.firebaseUid === requesterUid
+        );
+        if (oldUidMatches.length > 1) {
+          return res.status(409).json({ found: false, error: "Ambiguous member record match." });
+        }
+        if (oldUidMatches.length === 1) {
+          return res.json({ found: true, data: pickPrefillFromLegacyDoc(oldUidMatches[0], req.user.email) });
         }
       }
-    });
 
-    if (!activeEventStr && closestEvent) {
-      activeEventStr = closestEvent;
-    }
-
-    // 2. Fetch Home Members
-    const membersSnap = await db.collection("members").get();
-    const homeMembers = membersSnap.docs.map(doc => {
-      const data = doc.data();
-      const firstName = data["First Name"] || data["Name"] || "";
-      const lastName = data["Last Name"] || "";
-      const fullName = `${firstName} ${lastName}`.replace(/\s+/g, ' ').trim();
-      return {
-        name: fullName,
-        email: data["Email"] || data["email"] || "",
-        phone: data["Mobile"] || data["Mobile Number"] || data["Phone"] || "",
-        department: data["Department"] || data["Branch"] || "",
-        yearOfStudy: data["Year"] || data["Year of Study"] || "",
-        division: data["Division"] || "",
-        rollNumber: data["Roll Number"] || data["Roll No"] || ""
-      };
-    });
-
-    // 3. Fetch Ambassadorials
-    const ambaSnap = await db.collection("ambassadorials").get();
-    const ambassadorials = ambaSnap.docs.map(doc => {
-      const data = doc.data();
-      return {
-        name: data.name || data.Name || "",
-        email: data.email || data.Email || "",
-        phone: data.phone || data.Phone || "",
-        college: data.college || data.College || "",
-      };
-    });
-
-    const responsePayload = {
-      status: "success",
-      activeEvent: activeEventStr,
-      allEvents: allEvents,
-      homeMembers: homeMembers,
-      ambassadorials: ambassadorials,
-      nonRotaractors: []
-    };
-
-    setCache("attendanceMembers", responsePayload);
-    res.json(responsePayload);
-  } catch (error) {
-    console.error("Error fetching attendance members:", error);
-    res.status(500).json({ status: "error", error: "Failed to fetch members." });
-  }
-});
-
-// PUBLIC: Fetch user details by name to pre-fill registration form (Memory-Cached)
-app.post("/api/members/prefill", async (req, res) => {
-  try {
-    const { firstName, lastName, fullName } = req.body;
-
-    let searchFirst = "";
-    let searchLast = "";
-
-    if (fullName) {
-      const parts = fullName.trim().split(" ");
-      searchFirst = parts[0].toLowerCase();
-      searchLast = parts.length > 1 ? parts.slice(1).join(" ").toLowerCase() : "";
-    } else if (firstName && lastName) {
-      searchFirst = firstName.trim().toLowerCase();
-      searchLast = lastName.trim().toLowerCase();
-    } else {
-      return res.status(400).json({ error: "Name is required." });
-    }
-
-    const { db } = await import("./SRC/firebase.js");
-    if (!db) throw new Error("Firestore database is not initialized.");
-
-    // Search in the NEW Web Registrations collection (membersWebRegi)
-    let newRegDocs = getCache("membersWebRegi");
-    if (!newRegDocs) {
-      const newRegSnapshot = await db.collection("membersWebRegi").get();
-      newRegDocs = newRegSnapshot.docs.map(doc => doc.data());
-      setCache("membersWebRegi", newRegDocs);
-    }
-
-    for (const data of newRegDocs) {
-      const dbFirst = (data.firstName || "").toLowerCase().trim();
-      const dbLast = (data.lastName || "").toLowerCase().trim();
-      const dbFull = `${dbFirst} ${dbLast}`.trim();
-
-      if (
-        (dbFirst === searchFirst && dbLast === searchLast) ||
-        (fullName && dbFull === fullName.trim().toLowerCase())
-      ) {
-        return res.json({ found: true, data }); // Perfect match in new database
+      // 2. Fallback to verified email mapping ONLY with email_verified === true and unambiguous single match
+      if (!emailVerified || !requesterEmail) {
+        return res.status(403).json({
+          found: false,
+          error: "Verified email or UID-linked member record required for profile prefill.",
+        });
       }
-    }
 
-    // Search in the OLD migrated members collection (members)
-    let oldRegDocs = getCache("membersOld");
-    if (!oldRegDocs) {
-      const oldRegSnapshot = await db.collection("members").get();
-      oldRegDocs = oldRegSnapshot.docs.map(doc => doc.data());
-      setCache("membersOld", oldRegDocs);
-    }
+      const webEmailMatches = newRegDocs.filter(data => {
+        const candidates = [data.email, data.gsuiteId, data.personalEmail]
+          .filter(v => typeof v === "string" && v.trim() !== "")
+          .map(v => v.trim().toLowerCase());
+        return candidates.includes(requesterEmail);
+      });
 
-    for (const data of oldRegDocs) {
-      const oldFirst = (data["First Name"] || data["Name"] || "").toLowerCase().trim();
-      const oldLast = (data["Last Name"] || "").toLowerCase().trim();
-      const oldFull = `${oldFirst} ${oldLast}`.trim();
-
-      // Check if it matches exactly, or if "First Name" contained both (e.g. "Ajay Sharma")
-      if (
-        (oldFirst === searchFirst && oldLast === searchLast) ||
-        (oldFirst === `${searchFirst} ${searchLast}`) ||
-        (fullName && oldFull === fullName.trim().toLowerCase()) ||
-        (fullName && oldFirst === fullName.trim().toLowerCase())
-      ) {
-        // Map old sheet headers to new form camelCase fields
-        const mappedData = {
-          email: data["Email"] || data["email"] || "",
-          personalEmail: data["Personal mail ID"] || "",
-          gsuiteId: data["Gsuite ID"] || "",
-          firstName: data["First Name"] || searchFirst,
-          middleName: data["Middle Name"] || "",
-          lastName: data["Last Name"] || searchLast,
-          dob: data["Date of Birth"] || "",
-          gender: data["Gender"] || "",
-          bloodGroup: data["Blood Group"] || "",
-          phone: data["Mobile Number"] || data["Phone"] || "",
-          year: data["Year"] || "",
-          department: data["Department"] || "",
-          division: data["Division"] || "",
-          rollNumber: data["Roll Number"] || "",
-          addressLine1: data["Residential Address Line 1"] || "",
-          addressLine2: data["Residential Address Line 2"] || "",
-          addressLine3: data["Residential Address Line 3"] || "",
-          pincode: data["Pincode"] || "",
-          city: data["City"] || "",
-          railwayStation: data["Nearby Railway Station"] || "",
-          fatherName: data["Full Name of Father"] || "",
-          fatherAge: data["Age of Father"] || "",
-          fatherOccupation: data["Occupation of Father"] || "",
-          fatherPhone: data["Mobile Number of Father"] || "",
-          motherName: data["Full Name of Mother"] || "",
-          motherAge: data["Age of Mother"] || "",
-          motherOccupation: data["Occupation of Mother"] || "",
-          motherPhone: data["Mobile Number of Mother"] || "",
-          hobbies: data["Hobbies"] || "",
-          talent: data["Talent/Special Skill"] || "",
-          reasonToJoin: data["Why do you wish to join Rotaract club?"] || "",
-          contribution: data["How would you contribute towards the betterment of the club?"] || "",
-          pastRotaractExperience: data["Have you been a part of Rotaract before?"] || "No",
-          pastExperienceDetails: data["If yes, which club and post?"] || "",
-          howDidYouHear: data["How did you get to know about our club?"] || ""
-        };
-        return res.json({ found: true, data: mappedData });
+      if (webEmailMatches.length > 1) {
+        return res.status(409).json({ found: false, error: "Ambiguous member record match." });
       }
-    }
+      if (webEmailMatches.length === 1) {
+        return res.json({ found: true, data: pickPrefillFromWebDoc(webEmailMatches[0], req.user.email) });
+      }
 
-    return res.json({ found: false });
-  } catch (error) {
-    console.error("Error prefilling member details:", error);
-    res.status(500).json({ error: "Failed to prefill member details." });
+      const oldEmailMatches = oldRegDocs.filter(data => {
+        const candidates = [data["Email"], data["email"], data["Gsuite ID"], data["Personal mail ID"]]
+          .filter(v => typeof v === "string" && v.trim() !== "")
+          .map(v => v.trim().toLowerCase());
+        return candidates.includes(requesterEmail);
+      });
+
+      if (oldEmailMatches.length > 1) {
+        return res.status(409).json({ found: false, error: "Ambiguous member record match." });
+      }
+      if (oldEmailMatches.length === 1) {
+        return res.json({ found: true, data: pickPrefillFromLegacyDoc(oldEmailMatches[0], req.user.email) });
+      }
+
+      return res.json({ found: false });
+    } catch (error) {
+      console.error("Error prefilling member details:", error);
+      res.status(500).json({ error: "Failed to prefill member details." });
+    }
   }
-});
+);
 
 // ADMIN: In-Memory Cache Diagnostics and Manual Purge
-app.get("/api/admin/cache/stats", (req, res) => {
-  res.json(getCacheStats());
-});
+app.get(
+  "/api/admin/cache/stats",
+  requirePermission({ permission: PERMISSIONS.SYSTEM_DIAGNOSTICS_READ }),
+  (req, res) => {
+    res.json(getCacheStats());
+  }
+);
 
 app.post(
   "/api/admin/cache/clear",
-  requirePermission({ allowedPositions: ["PRESIDENT", "SECRETARY", "JOINT_SECRETARY", "VICE_PRESIDENT"] }),
+  requirePermission({ permission: PERMISSIONS.CACHE_MANAGE }),
   (req, res) => {
     invalidateCache();
     res.json({ success: true, message: "All in-memory cache flushed successfully!" });
   }
 );
 
-// ADMIN: Submit attendance (Requires POST)
-app.post(
-  "/api/attendance",
-  requirePermission({ allowedPositions: ["PRESIDENT", "SECRETARY", "JOINT_SECRETARY", "VICE_PRESIDENT", "SAA", "CP_HRD"] }),
+// ADMIN: Sync Outbox Diagnostics and Bounded Reconciliation Retry
+app.get(
+  "/api/admin/sync/failures",
+  requirePermission({ permission: PERMISSIONS.SYSTEM_DIAGNOSTICS_READ }),
   async (req, res) => {
     try {
-      const { db } = await import("./SRC/firebase.js");
-      if (db) {
-        const { event, attendees } = req.body; // Expects an array of attendee objects
-        if (event && Array.isArray(attendees) && attendees.length > 0) {
-          const eventDocRef = db.collection("attendance").doc(event);
-          const { FieldValue } = await import("firebase-admin/firestore");
+      const failures = await listFailedSyncs(db);
+      res.json({ failures });
+    } catch (error) {
+      res.status(500).json({ error: "Failed to load sync outbox records." });
+    }
+  }
+);
 
-          // Map the frontend attendees array into the exact shape Firestore expects
-          const firestoreAttendees = attendees.map(a => ({
-            name: a.name,
-            email: a.email || "",
-            timestamp: new Date().toISOString()
-          }));
-
-          // Use arrayUnion to prevent Race Conditions.
-          // This mathematically appends the array without overwriting existing data.
-          await eventDocRef.set({
-            eventName: event,
-            updatedAt: new Date().toISOString()
-          }, { merge: true });
-
-          await eventDocRef.update({
-            attendees: FieldValue.arrayUnion(...firestoreAttendees)
-          });
-        }
+app.post(
+  "/api/admin/sync/:id/retry",
+  requirePermission({ permission: PERMISSIONS.CACHE_MANAGE }),
+  async (req, res) => {
+    try {
+      const result = await retryFailedSync({ db, outboxId: req.params.id, env, fetchImpl });
+      if (!result.ok) {
+        return res.status(502).json({ error: result.error, outboxId: result.outboxId });
       }
+      res.json(result);
+    } catch (error) {
+      if (error.statusCode === 404 || error.statusCode === 409) {
+        return res.status(error.statusCode).json({ error: error.message });
+      }
+      res.status(500).json({ error: "Failed to retry sync record." });
+    }
+  }
+);
 
-      // Respond to frontend immediately for blazing fast UI!
-      res.json({
-        status: "success",
-        message: "Attendance logged to Firestore (syncing to sheets in background)"
-      });
+// ADMIN: Submit attendance (Zod validation, duplicate prevention, atomic transaction, outbox sync)
+app.post(
+  "/api/attendance",
+  requirePermission({ permission: PERMISSIONS.ATTENDANCE_WRITE }),
+  async (req, res) => {
+    try {
+      const parsed = parseWithZod(AttendanceSubmitSchema, req.body);
+      const eventName = parsed.event;
+      const idempotencyKey =
+        parsed.idempotencyKey || String(req.get("Idempotency-Key") || "").trim();
 
-      // Dual-Sync to Apps Script in the background (fire-and-forget)
-      const appsScriptPayload = {
-        ...req.body,
-        pin: "rctcet"
+      const attendeeIdentityKey = (a) => {
+        const em = String(a.email || "").trim().toLowerCase();
+        return em ? `email:${em}` : `name:${String(a.name || "").trim().toLowerCase()}`;
       };
 
-      fetch(process.env.VITE_GOOGLE_APPS_SCRIPT_ATTENDANCE_URL, {
-        method: "POST",
-        headers: { "Content-Type": "text/plain;charset=utf-8" },
-        body: JSON.stringify(appsScriptPayload)
-      }).then(r => r.json()).then(data => {
-        if (data.status !== 'success') {
-          console.error("Apps Script background sync issue:", data.message);
+      // Reject duplicates inside the same submission batch
+      const batchSeen = new Set();
+      const sanitizedAttendees = [];
+      for (const raw of parsed.attendees) {
+        const key = attendeeIdentityKey(raw);
+        if (batchSeen.has(key)) {
+          return res.status(400).json({ error: `Duplicate attendee in submission: ${raw.name}` });
         }
-      }).catch(err => {
-        console.error("Background Apps Script sync failed:", err);
+        batchSeen.add(key);
+        sanitizedAttendees.push({
+          memberId: raw.memberId || "",
+          name: raw.name,
+          email: raw.email || "",
+          type: raw.type || "",
+          club: raw.club || raw.otherClub || "",
+          department: raw.department || "",
+          division: raw.division || "",
+        });
+      }
+
+      const markedAt = new Date().toISOString();
+      const auditActor = {
+        uid: req.user.uid,
+        email: req.user.email || "",
+        position: req.user.position || "",
+        markedAt,
+      };
+
+      const payloadHash = crypto
+        .createHash("sha256")
+        .update(canonicalJsonStringify({ eventName, attendees: sanitizedAttendees }))
+        .digest("hex");
+
+      let auditRecordId = null;
+      let stagedOutboxId = null;
+      let txReplayedResponse = null;
+
+      if (db) {
+        // Resolve stable memberId from synced members directory so attendance persists across email edits
+        const knownMemberEmails = new Set();
+        const knownMemberNames = new Set();
+        const memberIdByEmail = new Map();
+        const memberIdByName = new Map();
+        const membersSnap = await db.collection("members").get();
+        membersSnap.forEach((doc) => {
+          const d = doc.data() || {};
+          const stableId = typeof d.memberId === "string" && d.memberId.trim() ? d.memberId.trim() : doc.id;
+          const em = String(d["Email"] || d["email"] || "").trim().toLowerCase();
+          const fn = `${d["First Name"] || d["Name"] || ""} ${d["Last Name"] || ""}`.replace(/\s+/g, " ").trim().toLowerCase();
+          if (em) {
+            knownMemberEmails.add(em);
+            memberIdByEmail.set(em, stableId);
+          }
+          if (fn) {
+            knownMemberNames.add(fn);
+            memberIdByName.set(fn, stableId);
+          }
+        });
+
+        const attendanceDocRef = db.collection("attendance").doc(eventName);
+        const auditDocRef = db.collection("attendance_audit_logs").doc();
+        const idemRef = idempotencyKey
+          ? db
+              .collection("idempotency_keys")
+              .doc(`att_${crypto.createHash("sha256").update(idempotencyKey).digest("hex").slice(0, 24)}`)
+          : null;
+        auditRecordId = auditDocRef.id;
+
+        const firestoreAttendees = sanitizedAttendees.map((a) => {
+          const emailLower = String(a.email || "").trim().toLowerCase();
+          const nameLower = String(a.name || "").trim().toLowerCase();
+          const resolvedMemberId =
+            (a.memberId && String(a.memberId).trim()) ||
+            (emailLower && memberIdByEmail.get(emailLower)) ||
+            (nameLower && memberIdByName.get(nameLower)) ||
+            null;
+          return {
+            memberId: resolvedMemberId,
+            name: a.name,
+            email: a.email,
+            timestamp: markedAt,
+            markedByUid: auditActor.uid,
+            markedByPosition: auditActor.position,
+            verifiedDirectoryMember:
+              Boolean(resolvedMemberId) ||
+              (emailLower && knownMemberEmails.has(emailLower)) ||
+              knownMemberNames.has(nameLower),
+          };
+        });
+
+        const auditRecord = {
+          eventName,
+          actorUid: auditActor.uid,
+          actorEmail: auditActor.email,
+          actorPosition: auditActor.position,
+          markedAt,
+          attendeeCount: firestoreAttendees.length,
+          attendeeNames: firestoreAttendees.map((a) => a.name),
+          attendeeEmails: firestoreAttendees.map((a) => a.email).filter(Boolean),
+        };
+
+        txReplayedResponse = await db.runTransaction(async (tx) => {
+          if (idemRef) {
+            const idemSnap = await tx.get(idemRef);
+            if (idemSnap.exists) {
+              const prev = idemSnap.data() || {};
+              if (prev.payloadHash !== payloadHash) {
+                const err = new Error("Idempotency key already used with different attendance list.");
+                err.statusCode = 409;
+                throw err;
+              }
+              return prev.response;
+            }
+          }
+
+          const existingSnap = await tx.get(attendanceDocRef);
+          const existingData = existingSnap.exists ? existingSnap.data() || {} : {};
+          const existingAttendees = Array.isArray(existingData.attendees) ? existingData.attendees : [];
+          const existingAuditLogs = Array.isArray(existingData.auditLogs) ? existingData.auditLogs : [];
+
+          const alreadyMarkedKeys = new Set(existingAttendees.map(attendeeIdentityKey));
+          const duplicateEntry = firestoreAttendees.find((a) => alreadyMarkedKeys.has(attendeeIdentityKey(a)));
+          if (duplicateEntry) {
+            const dupErr = new Error(`Duplicate attendance entry already logged for: ${duplicateEntry.name}`);
+            dupErr.statusCode = 409;
+            dupErr.reason = "DUPLICATE_ATTENDANCE";
+            throw dupErr;
+          }
+
+          const responsePayload = {
+            status: "success",
+            message: "Attendance logged atomically to Firestore (syncing to sheets in background)",
+            markedCount: sanitizedAttendees.length,
+            markedBy: auditActor.uid,
+            auditId: auditRecordId,
+          };
+
+          tx.set(
+            attendanceDocRef,
+            {
+              eventName,
+              updatedAt: markedAt,
+              lastMarkedBy: auditActor,
+              attendees: [...existingAttendees, ...firestoreAttendees],
+              auditLogs: [
+                ...existingAuditLogs,
+                {
+                  ...auditActor,
+                  attendeeCount: firestoreAttendees.length,
+                  auditDocId: auditRecordId,
+                },
+              ],
+            },
+            { merge: true }
+          );
+
+          tx.set(auditDocRef, auditRecord);
+          if (idemRef) {
+            tx.set(idemRef, { payloadHash, response: responsePayload, createdAt: markedAt });
+          }
+
+          const staged = stageOutboxInTransaction({
+            tx,
+            db,
+            operationType: "attendance_submit",
+            entityId: `${eventName}_${auditRecordId || markedAt}`,
+            urlEnvName: "APPS_SCRIPT_ATTENDANCE_URL",
+            secretEnvName: "APPS_SCRIPT_ATTENDANCE_SECRET",
+            secretFieldName: "pin",
+            payload: {
+              event: eventName,
+              attendees: sanitizedAttendees,
+              markedBy: auditActor,
+            },
+            contentType: "text/plain;charset=utf-8",
+            nowIso: markedAt,
+          });
+          stagedOutboxId = staged.outboxId;
+
+          return null;
+        });
+      }
+
+      if (txReplayedResponse) {
+        return res.json(txReplayedResponse);
+      }
+
+      res.json({
+        status: "success",
+        message: "Attendance logged atomically to Firestore (syncing to sheets in background)",
+        markedCount: sanitizedAttendees.length,
+        markedBy: auditActor.uid,
+        auditId: auditRecordId,
       });
 
+      void dispatchAppsScriptSync({
+        db,
+        operationType: "attendance_submit",
+        entityId: `${eventName}_${auditRecordId || markedAt}`,
+        outboxId: stagedOutboxId,
+        urlEnvName: "APPS_SCRIPT_ATTENDANCE_URL",
+        secretEnvName: "APPS_SCRIPT_ATTENDANCE_SECRET",
+        secretFieldName: "pin",
+        payload: {
+          event: eventName,
+          attendees: sanitizedAttendees,
+          markedBy: auditActor,
+        },
+        contentType: "text/plain;charset=utf-8",
+        env,
+        fetchImpl,
+      });
     } catch (error) {
+      if (error.statusCode === 400 || error.statusCode === 409) {
+        return res.status(error.statusCode).json({ error: error.message });
+      }
       console.error("Error submitting attendance:", error);
       res.status(500).json({ error: "Failed to submit attendance." });
     }
@@ -817,30 +1646,73 @@ app.get("/getEventsDrive", async (req, res) => {
   }
 });
 
-// PUBLIC submit Event Feedback (Dual-Synced)
+// PUBLIC submit Event Feedback (Zod validated)
 app.post("/addFeedBack", async (req, res) => {
   try {
-    const { name, mail, event, feedback, clubname } = req.body;
+    const parsed = parseWithZod(FeedBackSchema, req.body);
 
-    if (!name || !event || !feedback || !clubname) {
-      return res.status(400).json({
-        error: "Missing required fields: name, event, feedback, clubname",
-      });
-    }
-
-    const result = await appendFeedBack({ name, mail, event, feedback, clubname });
+    const result = await appendFeedBack(parsed);
     if (!result) {
       return res.status(500).json({ error: "Failed to append FeedBack data." });
     }
 
     res.json({ message: "FeedBack added successfully (Dual-Synced)", updates: result });
   } catch (err) {
+    if (err.statusCode === 400) {
+      return res.status(400).json({ error: err.message });
+    }
     res.status(500).json({ error: "Server error while adding FeedBack." });
   }
 });
 
-const PORT = process.env.PORT || 3000;
+  // 404 Handler for unmatched routes
+  app.use((req, res) => {
+    res.status(404).json({ error: "Endpoint not found." });
+  });
 
-app.listen(PORT, () => {
-  console.log(`RctcetBackend running with Strict Privilege Boundaries on http://localhost:${PORT}`);
-});
+  // Centralized Error Handler (safe responses; never leaks stack traces or secrets)
+  app.use((err, req, res, _next) => {
+    if (res.headersSent) return;
+
+    if (err.type === "entity.too.large" || err.status === 413 || err.statusCode === 413) {
+      return res.status(413).json({ error: "Request payload exceeds allowed size limit." });
+    }
+
+    if (err instanceof SyntaxError && (err.type === "entity.parse.failed" || err.status === 400)) {
+      return res.status(400).json({ error: "Malformed JSON request body." });
+    }
+
+    const status = Number(err.statusCode || err.status) || 500;
+    if (status >= 400 && status < 500) {
+      return res.status(status).json({ error: err.message || "Request rejected." });
+    }
+
+    console.error(`[Error] ${req.method} ${req.path}: ${err.message}`);
+    return res.status(500).json({ error: "Internal server error." });
+  });
+
+  return app;
+}
+
+const app = createApp();
+export { app };
+export default app;
+
+const isMainModule =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMainModule) {
+  const envCheck = validateStartupEnv(process.env);
+  if (!envCheck.ok) {
+    console.warn(`[Startup Env Warning] ${envCheck.errors.join(" | ")}`);
+  }
+  for (const w of envCheck.warnings) {
+    console.warn(`[Startup Env Notice] ${w}`);
+  }
+
+  const PORT = process.env.PORT || 3000;
+  app.listen(PORT, () => {
+    console.log(`RctcetBackend running with Strict Privilege Boundaries on http://localhost:${PORT}`);
+  });
+}

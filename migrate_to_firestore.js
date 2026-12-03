@@ -4,12 +4,13 @@ import { getFirestore } from 'firebase-admin/firestore';
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { requireServerEnv } from './SRC/appsScriptClient.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.join(__dirname, '.env') });
 
-const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbx_UXthpW40MZm6Cq-dzbHr99x-XZDMxJWEcc0HGlBXP4xCFQhfrws62PKBP0-oRlrL1w/exec";
-const ADMIN_KEY = "rcevents";
+const APPS_SCRIPT_URL = requireServerEnv('APPS_SCRIPT_EVENTS_URL');
+const ADMIN_KEY = requireServerEnv('APPS_SCRIPT_ADMIN_KEY');
 
 // Initialize Firebase Admin
 let db;
