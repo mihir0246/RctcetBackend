@@ -1,5 +1,6 @@
 # Authors
 
-Founding Developers (Equal Historical Recognition):
+Founding Developers:
+
 - Mihir Sonawane — Founding Developer
 - Fuzail Khan — Founding Developer

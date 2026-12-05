@@ -1396,7 +1396,6 @@ app.post(
   }
 );
 
-// TECHNICAL CUSTODIAN: Dedicated Technical Dashboard & Security Audit
 const RECOVERY_TOKEN_PREFIX = "tr1.";
 const RECOVERY_TOKEN_TTL_MS = 15 * 60 * 1000;
 

@@ -1,4 +1,39 @@
+import crypto from "node:crypto";
 import { auth as defaultAuth, db as defaultDb } from "./firebase.js";
+
+const RECOVERY_TOKEN_PREFIX = "tr1.";
+
+export function verifyTechnicalRecoveryToken(token, secret) {
+  if (typeof token !== "string" || !token.startsWith(RECOVERY_TOKEN_PREFIX) || !secret) return null;
+  const rest = token.slice(RECOVERY_TOKEN_PREFIX.length);
+  const dotIdx = rest.indexOf(".");
+  if (dotIdx <= 0) return null;
+  const payload = rest.slice(0, dotIdx);
+  const sig = rest.slice(dotIdx + 1);
+  const expectedSig = crypto.createHmac("sha256", secret).update(payload, "utf8").digest("base64url");
+  const sigBuf = Buffer.from(sig, "utf8");
+  const expectedBuf = Buffer.from(expectedSig, "utf8");
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    const expectedSub = (process.env.GOOGLE_RECOVERY_SUB || "").trim();
+    if (
+      !parsed?.sub ||
+      !expectedSub ||
+      parsed.sub !== expectedSub ||
+      parsed.scope !== "technical_dashboard" ||
+      typeof parsed.exp !== "number" ||
+      Date.now() > parsed.exp
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Centralized Phase 0 Named Permissions.
@@ -207,7 +242,34 @@ export function createAuthMiddleware({ auth = defaultAuth, db = defaultDb } = {}
     }
 
     const idToken = authHeader.slice("Bearer ".length).trim();
-    if (!idToken || !auth) {
+    if (!idToken) {
+      req.user = null;
+      return next();
+    }
+
+    if (idToken.startsWith(RECOVERY_TOKEN_PREFIX)) {
+      const parsed = verifyTechnicalRecoveryToken(idToken, process.env.TECHNICAL_RECOVERY_SECRET || "");
+      if (!parsed) {
+        req.user = null;
+        return next();
+      }
+      req.user = {
+        uid: `recovery:${parsed.sub}`,
+        email: "",
+        emailVerified: true,
+        position: "GBM",
+        roles: ["TECHNICAL_CUSTODIAN"],
+        assignedAvenues: [],
+        memberId: null,
+        membershipStatus: "NONE",
+        disabled: false,
+        isRecoverySession: true,
+        name: "Technical Recovery",
+      };
+      return next();
+    }
+
+    if (!auth) {
       req.user = null;
       return next();
     }
@@ -280,8 +342,6 @@ export function createAuthMiddleware({ auth = defaultAuth, db = defaultDb } = {}
           };
         }
 
-        // Resolve confidential TECHNICAL_CUSTODIAN role independently of users/{uid} club positions.
-        // Account suspension (disabled === true) or explicit revocation (active === false) overrides technical access.
         if (userProfile.disabled !== true) {
           let isTechnicalCustodian = false;
           const envCustodianUid = typeof process.env.TECHNICAL_KEY === "string"
