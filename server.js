@@ -865,6 +865,7 @@ app.post("/addContactUs", async (req, res) => {
 // PUBLIC: Get all active, future events
 app.get("/api/events", async (req, res) => {
   try {
+    res.set("Cache-Control", "public, max-age=60, stale-while-revalidate=300");
     const cached = getCache("eventsPublic");
     if (cached) return res.json(cached);
 
