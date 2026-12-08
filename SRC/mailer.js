@@ -14,12 +14,40 @@ const createTransporter = () => {
   });
 };
 
+const dispatchEmail = async ({ to, subject, html, from = `"Rotaract Club of TCET" <${process.env.EMAIL_USER || "rctcet2627@gmail.com"}>` }) => {
+  const brevoKey = process.env.BREVO_API_KEY;
+  const senderEmail = process.env.EMAIL_USER || "rctcet2627@gmail.com";
+  if (brevoKey) {
+    const res = await fetch("https://api.brevo.com/v3/smtp/email", {
+      method: "POST",
+      headers: {
+        "api-key": brevoKey,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({
+        sender: { name: "Rotaract Club of TCET", email: senderEmail },
+        to: [{ email: to }],
+        subject,
+        htmlContent: html,
+      }),
+    });
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`Brevo API error (${res.status}): ${errText}`);
+    }
+    return await res.json();
+  }
+  const transporter = createTransporter();
+  return await transporter.sendMail({ from, to, subject, html });
+};
+
 export const sendFineIssuedEmail = async ({ to, name, baseAmount, surcharge, reason, paymentDeadline }) => {
   try {
     const transporter = createTransporter();
     
     // Fallback if env vars not set, so it doesn't crash the server
-    if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS) {
+    if (!process.env.BREVO_API_KEY && (!process.env.EMAIL_USER || !process.env.EMAIL_PASS)) {
       console.warn("EMAIL_USER or EMAIL_PASS not set in .env. Skipping email send.");
       return false;
     }
@@ -60,7 +88,7 @@ export const sendFineIssuedEmail = async ({ to, name, baseAmount, surcharge, rea
       </div>
     `;
 
-    const info = await transporter.sendMail({
+    const info = await dispatchEmail({
       from: `"RC TCET SAA" <${process.env.EMAIL_USER}>`,
       to,
       subject: "Action Required: Fine Notification - RC TCET",
@@ -79,7 +107,7 @@ export const sendFineReceiptEmail = async ({ to, name, totalPaid, reason }) => {
   try {
     const transporter = createTransporter();
     
-    if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS) {
+    if (!process.env.BREVO_API_KEY && (!process.env.EMAIL_USER || !process.env.EMAIL_PASS)) {
       console.warn("EMAIL_USER or EMAIL_PASS not set in .env. Skipping email send.");
       return false;
     }
@@ -111,7 +139,7 @@ export const sendFineReceiptEmail = async ({ to, name, totalPaid, reason }) => {
       </div>
     `;
 
-    const info = await transporter.sendMail({
+    const info = await dispatchEmail({
       from: `"RC TCET SAA" <${process.env.EMAIL_USER}>`,
       to,
       subject: "Payment Receipt: Fine Cleared - RC TCET",
@@ -137,7 +165,7 @@ function escapeHtml(str) {
 
 export const sendMemberOtpEmail = async ({ to, name = "Member", otp, expiresMinutes = 10 }) => {
   try {
-    if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS) {
+    if (!process.env.BREVO_API_KEY && (!process.env.EMAIL_USER || !process.env.EMAIL_PASS)) {
       console.warn("EMAIL_USER or EMAIL_PASS not set in .env. Skipping member OTP email send.");
       return false;
     }
@@ -157,7 +185,7 @@ export const sendMemberOtpEmail = async ({ to, name = "Member", otp, expiresMinu
       </div>
     `;
 
-    await transporter.sendMail({
+    await dispatchEmail({
       from: `"RC TCET Portal" <${process.env.EMAIL_USER}>`,
       to,
       subject: "Your RCTCET Member Activation Code",
@@ -172,12 +200,12 @@ export const sendMemberOtpEmail = async ({ to, name = "Member", otp, expiresMinu
 
 export const sendMemberAlreadyActiveNoticeEmail = async ({ to, name = "Member" }) => {
   try {
-    if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS) {
+    if (!process.env.BREVO_API_KEY && (!process.env.EMAIL_USER || !process.env.EMAIL_PASS)) {
       return false;
     }
     const transporter = createTransporter();
     const safeName = escapeHtml(name || "Member");
-    await transporter.sendMail({
+    await dispatchEmail({
       from: `"RC TCET Portal" <${process.env.EMAIL_USER}>`,
       to,
       subject: "RCTCET Member Account Already Activated",
