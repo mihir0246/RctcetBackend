@@ -1444,6 +1444,37 @@ app.post(
   }
 );
 
+app.delete(
+  "/api/admin/sync/:id",
+  requirePermission({ permission: PERMISSIONS.CACHE_MANAGE }),
+  async (req, res) => {
+    try {
+      await db.collection("sync_outbox").doc(req.params.id).delete();
+      res.json({ success: true, deletedId: req.params.id });
+    } catch (error) {
+      res.status(500).json({ error: "Failed to dismiss sync record." });
+    }
+  }
+);
+
+app.delete(
+  "/api/admin/sync",
+  requirePermission({ permission: PERMISSIONS.CACHE_MANAGE }),
+  async (req, res) => {
+    try {
+      const failures = await listFailedSyncs(db);
+      const batch = db.batch();
+      for (const item of failures) {
+        batch.delete(db.collection("sync_outbox").doc(item.id));
+      }
+      await batch.commit();
+      res.json({ success: true, cleared: failures.length });
+    } catch (error) {
+      res.status(500).json({ error: "Failed to clear sync outbox." });
+    }
+  }
+);
+
 const RECOVERY_TOKEN_PREFIX = "tr1.";
 const RECOVERY_TOKEN_TTL_MS = 15 * 60 * 1000;
 
