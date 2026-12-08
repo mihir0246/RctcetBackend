@@ -548,6 +548,54 @@ app.post(
   }
 );
 
+// ADMIN: Assign per-user permission overrides (President / Master Admin)
+app.post(
+  "/api/admin/assign-permissions",
+  requirePermission({ permission: PERMISSIONS.ROLES_MANAGE }),
+  async (req, res) => {
+    try {
+      const { targetUid, extraPermissions = [], revokedPermissions = [] } = req.body || {};
+      if (!targetUid || typeof targetUid !== "string") {
+        return res.status(400).json({ error: "targetUid is required." });
+      }
+      const allowedValues = new Set(
+        Object.values(PERMISSIONS).filter(
+          (p) => p !== PERMISSIONS.TECHNICAL_DASHBOARD_READ && p !== PERMISSIONS.SECURITY_AUDIT_READ
+        )
+      );
+      const cleanExtra = Array.isArray(extraPermissions)
+        ? [...new Set(extraPermissions.filter((p) => allowedValues.has(p)))]
+        : [];
+      const cleanRevoked = Array.isArray(revokedPermissions)
+        ? [...new Set(revokedPermissions.filter((p) => allowedValues.has(p)))]
+        : [];
+
+      const userRef = db.collection("users").doc(targetUid);
+      const snap = await userRef.get();
+      if (!snap.exists) {
+        return res.status(404).json({ error: "Target user not found." });
+      }
+
+      await userRef.update({
+        extraPermissions: cleanExtra,
+        revokedPermissions: cleanRevoked,
+        updatedAt: new Date().toISOString(),
+        updatedBy: req.user.uid,
+      });
+
+      res.json({
+        success: true,
+        targetUid,
+        extraPermissions: cleanExtra,
+        revokedPermissions: cleanRevoked,
+      });
+    } catch (error) {
+      console.error("Error assigning permissions:", error);
+      res.status(500).json({ error: "Failed to assign permissions." });
+    }
+  }
+);
+
 /* -------------------------------------------------------------------------- */
 /*                       SAA FINE LEDGER (STRICTLY SAA & PRESIDENT ONLY)      */
 /* -------------------------------------------------------------------------- */

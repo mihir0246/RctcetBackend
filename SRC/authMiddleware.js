@@ -215,6 +215,22 @@ export function resolveUserPermissions(user) {
     }
   }
 
+  // President-controlled per-user permission overrides
+  if (Array.isArray(user.extraPermissions)) {
+    for (const perm of user.extraPermissions) {
+      if (typeof perm === "string" && perm.trim()) {
+        perms.add(perm.trim());
+      }
+    }
+  }
+  if (Array.isArray(user.revokedPermissions) && !perms.has("*")) {
+    for (const perm of user.revokedPermissions) {
+      if (typeof perm === "string" && perm.trim()) {
+        perms.delete(perm.trim());
+      }
+    }
+  }
+
   return perms;
 }
 
