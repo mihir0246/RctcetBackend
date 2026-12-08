@@ -301,6 +301,12 @@ export function createAuthMiddleware({ auth = defaultAuth, db = defaultDb } = {}
             assignedAvenues: Array.isArray(docData.assignedAvenues)
               ? docData.assignedAvenues.filter((a) => typeof a === "string")
               : [],
+            extraPermissions: Array.isArray(docData.extraPermissions)
+              ? docData.extraPermissions.filter((p) => typeof p === "string")
+              : [],
+            revokedPermissions: Array.isArray(docData.revokedPermissions)
+              ? docData.revokedPermissions.filter((p) => typeof p === "string")
+              : [],
             memberId: validMemberId,
             membershipStatus: validMembershipStatus,
             disabled: docData.disabled === true,
