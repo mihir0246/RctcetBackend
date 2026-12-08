@@ -554,7 +554,7 @@ app.post(
   requirePermission({ permission: PERMISSIONS.ROLES_MANAGE }),
   async (req, res) => {
     try {
-      const { targetUid, extraPermissions = [], revokedPermissions = [] } = req.body || {};
+      const { targetUid, extraPermissions = [], revokedPermissions = [], assignedAvenues } = req.body || {};
       if (!targetUid || typeof targetUid !== "string") {
         return res.status(400).json({ error: "targetUid is required." });
       }
@@ -576,18 +576,24 @@ app.post(
         return res.status(404).json({ error: "Target user not found." });
       }
 
-      await userRef.update({
+      const updatePayload = {
         extraPermissions: cleanExtra,
         revokedPermissions: cleanRevoked,
         updatedAt: new Date().toISOString(),
         updatedBy: req.user.uid,
-      });
+      };
+      if (Array.isArray(assignedAvenues)) {
+        updatePayload.assignedAvenues = [...new Set(assignedAvenues.map((a) => String(a).trim()).filter(Boolean))];
+      }
+
+      await userRef.update(updatePayload);
 
       res.json({
         success: true,
         targetUid,
         extraPermissions: cleanExtra,
         revokedPermissions: cleanRevoked,
+        ...(updatePayload.assignedAvenues ? { assignedAvenues: updatePayload.assignedAvenues } : {}),
       });
     } catch (error) {
       console.error("Error assigning permissions:", error);
