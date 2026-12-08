@@ -856,9 +856,12 @@ app.put(
 // READ Attendance Log Report (Restricted to PRESIDENT, SECRETARY, SAA, CP_HRD)
 app.get(
   "/api/admin/hrd-report",
-  requirePermission({ permission: PERMISSIONS.HRD_READ }),
+  requireAuth,
   async (req, res) => {
     try {
+      if (!hasPermission(req.user, PERMISSIONS.HRD_READ) && !hasPermission(req.user, PERMISSIONS.ATTENDANCE_READ)) {
+        return res.status(403).json({ error: "Forbidden" });
+      }
       const reportData = await getHrdReport();
       const canViewPhone =
         req.user.position === "PRESIDENT" ||
