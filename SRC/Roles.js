@@ -1,5 +1,5 @@
 import { auth as defaultAuth, db as defaultDb } from "./firebase.js";
-import { ALLOWED_POSITIONS, ALLOWED_ROLES, POSITION_TO_DEFAULT_ROLES } from "./authMiddleware.js";
+import { ALLOWED_POSITIONS, ALLOWED_ROLES, POSITION_TO_DEFAULT_ROLES, expandUserPermissions } from "./authMiddleware.js";
 
 const ELEVATED_ROLES = new Set([
   "MASTER_ADMIN",
@@ -34,13 +34,30 @@ export function createRolesService({ auth = defaultAuth, db = defaultDb } = {}) 
         rolesMap[doc.id] = doc.data();
       });
 
-      const mergedUsers = authUsers.map((user) => ({
-        ...user,
-        position: rolesMap[user.uid]?.position || "GBM",
-        roles: (rolesMap[user.uid]?.roles || ["MEMBER"]).filter((r) => r !== "TECHNICAL_CUSTODIAN"),
-        assignedAvenues: rolesMap[user.uid]?.assignedAvenues || [],
-        disabled: user.disabled || rolesMap[user.uid]?.disabled === true,
-      }));
+      const mergedUsers = authUsers.map((user) => {
+        const docData = rolesMap[user.uid] || {};
+        const position = docData.position || "GBM";
+        const roles = (docData.roles || ["MEMBER"]).filter((r) => r !== "TECHNICAL_CUSTODIAN");
+        const extraPermissions = Array.isArray(docData.extraPermissions) ? docData.extraPermissions : [];
+        const revokedPermissions = Array.isArray(docData.revokedPermissions) ? docData.revokedPermissions : [];
+        const disabled = user.disabled || docData.disabled === true;
+        return {
+          ...user,
+          position,
+          roles,
+          assignedAvenues: docData.assignedAvenues || [],
+          extraPermissions,
+          revokedPermissions,
+          effectivePermissions: expandUserPermissions({
+            position,
+            roles,
+            extraPermissions,
+            revokedPermissions,
+            disabled,
+          }),
+          disabled,
+        };
+      });
 
       return mergedUsers.sort((a, b) => a.name.localeCompare(b.name));
     } catch (error) {
