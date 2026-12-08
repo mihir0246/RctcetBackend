@@ -1475,6 +1475,194 @@ app.delete(
   }
 );
 
+/*   PHASE 1: POA, REPORTS, CALENDARS, SAA STATUS, BUDGET, CERTIFICATES       */
+/* -------------------------------------------------------------------------- */
+
+app.get("/api/admin/poa", requirePermission({ permission: PERMISSIONS.POA_READ }), async (req, res) => {
+  try {
+    const snap = await db.collection("poas").orderBy("createdAt", "desc").get();
+    res.json({ items: snap.docs.map((d) => ({ id: d.id, ...d.data() })) });
+  } catch (err) {
+    res.status(500).json({ error: "Failed to load POAs." });
+  }
+});
+
+app.post("/api/admin/poa", requirePermission({ permission: PERMISSIONS.POA_WRITE }), async (req, res) => {
+  try {
+    const { eventName, avenue, targetDate, objectives, budgetEstimate } = req.body || {};
+    if (!eventName || !avenue) return res.status(400).json({ error: "eventName and avenue are required." });
+    const doc = {
+      eventName: String(eventName).trim(),
+      avenue: String(avenue).trim(),
+      targetDate: String(targetDate || ""),
+      objectives: String(objectives || ""),
+      budgetEstimate: String(budgetEstimate || ""),
+      createdBy: req.user.uid,
+      createdByEmail: req.user.email || "",
+      createdAt: new Date().toISOString(),
+    };
+    const ref = await db.collection("poas").add(doc);
+    res.status(201).json({ id: ref.id, ...doc });
+  } catch (err) {
+    res.status(500).json({ error: "Failed to save POA." });
+  }
+});
+
+app.get("/api/admin/reports", requirePermission({ permission: PERMISSIONS.REPORTS_READ }), async (req, res) => {
+  try {
+    const snap = await db.collection("event_reports").orderBy("createdAt", "desc").get();
+    res.json({ items: snap.docs.map((d) => ({ id: d.id, ...d.data() })) });
+  } catch (err) {
+    res.status(500).json({ error: "Failed to load reports." });
+  }
+});
+
+app.post("/api/admin/reports", requirePermission({ permission: PERMISSIONS.REPORTS_WRITE }), async (req, res) => {
+  try {
+    const { eventName, avenue, eventDate, attendanceCount, summary, highlights } = req.body || {};
+    if (!eventName) return res.status(400).json({ error: "eventName is required." });
+    const doc = {
+      eventName: String(eventName).trim(),
+      avenue: String(avenue || "General"),
+      eventDate: String(eventDate || ""),
+      attendanceCount: Number(attendanceCount || 0),
+      summary: String(summary || ""),
+      highlights: String(highlights || ""),
+      createdBy: req.user.uid,
+      createdByEmail: req.user.email || "",
+      createdAt: new Date().toISOString(),
+    };
+    const ref = await db.collection("event_reports").add(doc);
+    res.status(201).json({ id: ref.id, ...doc });
+  } catch (err) {
+    res.status(500).json({ error: "Failed to save report." });
+  }
+});
+
+app.get("/api/admin/calendar", requireAuth, async (req, res) => {
+  try {
+    const scope = req.query.scope === "core" ? "core" : "bod";
+    const needed = scope === "core" ? PERMISSIONS.CALENDAR_CORE_READ : PERMISSIONS.CALENDAR_BOD_READ;
+    if (!hasPermission(req.user, needed)) return res.status(403).json({ error: "Forbidden" });
+    const snap = await db.collection("calendar_events").where("scope", "==", scope).get();
+    const items = snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => (a.date || "").localeCompare(b.date || ""));
+    res.json({ items });
+  } catch (err) {
+    res.status(500).json({ error: "Failed to load calendar." });
+  }
+});
+
+app.post("/api/admin/calendar", requireAuth, async (req, res) => {
+  try {
+    const { scope = "bod", title, date, avenue = "", notes = "" } = req.body || {};
+    const cleanScope = scope === "core" ? "core" : "bod";
+    const needed = cleanScope === "core" ? PERMISSIONS.CALENDAR_CORE_WRITE : PERMISSIONS.CALENDAR_BOD_WRITE;
+    if (!hasPermission(req.user, needed)) return res.status(403).json({ error: "Forbidden" });
+    if (!title || !date) return res.status(400).json({ error: "title and date are required." });
+    const doc = {
+      scope: cleanScope,
+      title: String(title).trim(),
+      date: String(date).trim(),
+      avenue: String(avenue).trim(),
+      notes: String(notes).trim(),
+      createdBy: req.user.uid,
+      createdAt: new Date().toISOString(),
+    };
+    const ref = await db.collection("calendar_events").add(doc);
+    res.status(201).json({ id: ref.id, ...doc });
+  } catch (err) {
+    res.status(500).json({ error: "Failed to create calendar item." });
+  }
+});
+
+app.delete("/api/admin/calendar/:id", requireAuth, async (req, res) => {
+  try {
+    const docRef = db.collection("calendar_events").doc(req.params.id);
+    const snap = await docRef.get();
+    if (!snap.exists) return res.status(404).json({ error: "Not found" });
+    const scope = snap.data()?.scope === "core" ? "core" : "bod";
+    const needed = scope === "core" ? PERMISSIONS.CALENDAR_CORE_WRITE : PERMISSIONS.CALENDAR_BOD_WRITE;
+    if (!hasPermission(req.user, needed)) return res.status(403).json({ error: "Forbidden" });
+    await docRef.delete();
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: "Failed to delete calendar item." });
+  }
+});
+
+app.patch("/api/admin/saafine/:id/status", requirePermission({ permission: PERMISSIONS.SAA_FINES_WRITE }), async (req, res) => {
+  try {
+    const { status } = req.body || {};
+    const cleanStatus = status === "PAID" ? "PAID" : "UNPAID";
+    await db.collection("saafine").doc(req.params.id).update({
+      status: cleanStatus,
+      statusUpdatedAt: new Date().toISOString(),
+      statusUpdatedBy: req.user.uid,
+    });
+    res.json({ success: true, id: req.params.id, status: cleanStatus });
+  } catch (err) {
+    res.status(500).json({ error: "Failed to update fine status." });
+  }
+});
+
+app.get("/api/admin/budget", requirePermission({ permission: PERMISSIONS.FINANCE_READ }), async (req, res) => {
+  try {
+    const snap = await db.collection("event_budgets").orderBy("createdAt", "desc").get();
+    res.json({ items: snap.docs.map((d) => ({ id: d.id, ...d.data() })) });
+  } catch (err) {
+    res.status(500).json({ error: "Failed to load budget entries." });
+  }
+});
+
+app.post("/api/admin/budget", requirePermission({ permission: PERMISSIONS.FINANCE_WRITE }), async (req, res) => {
+  try {
+    const { eventName, type = "EXPENSE", amount, description = "", receiptUrl = "" } = req.body || {};
+    if (!eventName || amount === undefined) return res.status(400).json({ error: "eventName and amount are required." });
+    const doc = {
+      eventName: String(eventName).trim(),
+      type: type === "INCOME" ? "INCOME" : "EXPENSE",
+      amount: Number(amount),
+      description: String(description).trim(),
+      receiptUrl: String(receiptUrl).trim(),
+      createdBy: req.user.uid,
+      createdAt: new Date().toISOString(),
+    };
+    const ref = await db.collection("event_budgets").add(doc);
+    res.status(201).json({ id: ref.id, ...doc });
+  } catch (err) {
+    res.status(500).json({ error: "Failed to save budget entry." });
+  }
+});
+
+app.post("/api/admin/certificates/approve", requirePermission({ permission: PERMISSIONS.CERTIFICATES_APPROVE }), async (req, res) => {
+  try {
+    const { eventName, memberEmail, memberName } = req.body || {};
+    if (!eventName || !memberEmail) return res.status(400).json({ error: "eventName and memberEmail are required." });
+    const doc = {
+      eventName: String(eventName).trim(),
+      memberEmail: String(memberEmail).trim().toLowerCase(),
+      memberName: String(memberName || memberEmail).trim(),
+      approvedBy: req.user.uid,
+      approvedAt: new Date().toISOString(),
+    };
+    const ref = await db.collection("certificates").add(doc);
+    res.status(201).json({ id: ref.id, ...doc });
+  } catch (err) {
+    res.status(500).json({ error: "Failed to approve certificate." });
+  }
+});
+
+app.get("/api/member/certificates", requireAuth, async (req, res) => {
+  try {
+    const email = String(req.user.email || "").toLowerCase();
+    if (!email) return res.json({ items: [] });
+    const snap = await db.collection("certificates").where("memberEmail", "==", email).get();
+    res.json({ items: snap.docs.map((d) => ({ id: d.id, ...d.data() })) });
+  } catch (err) {
+    res.status(500).json({ error: "Failed to load certificates." });
+  }
+});
+
 const RECOVERY_TOKEN_PREFIX = "tr1.";
 const RECOVERY_TOKEN_TTL_MS = 15 * 60 * 1000;
 
@@ -1994,194 +2182,6 @@ const isMainModule =
   path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 /* -------------------------------------------------------------------------- */
-/*   PHASE 1: POA, REPORTS, CALENDARS, SAA STATUS, BUDGET, CERTIFICATES       */
-/* -------------------------------------------------------------------------- */
-
-app.get("/api/admin/poa", requirePermission({ permission: PERMISSIONS.POA_READ }), async (req, res) => {
-  try {
-    const snap = await db.collection("poas").orderBy("createdAt", "desc").get();
-    res.json({ items: snap.docs.map((d) => ({ id: d.id, ...d.data() })) });
-  } catch (err) {
-    res.status(500).json({ error: "Failed to load POAs." });
-  }
-});
-
-app.post("/api/admin/poa", requirePermission({ permission: PERMISSIONS.POA_WRITE }), async (req, res) => {
-  try {
-    const { eventName, avenue, targetDate, objectives, budgetEstimate } = req.body || {};
-    if (!eventName || !avenue) return res.status(400).json({ error: "eventName and avenue are required." });
-    const doc = {
-      eventName: String(eventName).trim(),
-      avenue: String(avenue).trim(),
-      targetDate: String(targetDate || ""),
-      objectives: String(objectives || ""),
-      budgetEstimate: String(budgetEstimate || ""),
-      createdBy: req.user.uid,
-      createdByEmail: req.user.email || "",
-      createdAt: new Date().toISOString(),
-    };
-    const ref = await db.collection("poas").add(doc);
-    res.status(201).json({ id: ref.id, ...doc });
-  } catch (err) {
-    res.status(500).json({ error: "Failed to save POA." });
-  }
-});
-
-app.get("/api/admin/reports", requirePermission({ permission: PERMISSIONS.REPORTS_READ }), async (req, res) => {
-  try {
-    const snap = await db.collection("event_reports").orderBy("createdAt", "desc").get();
-    res.json({ items: snap.docs.map((d) => ({ id: d.id, ...d.data() })) });
-  } catch (err) {
-    res.status(500).json({ error: "Failed to load reports." });
-  }
-});
-
-app.post("/api/admin/reports", requirePermission({ permission: PERMISSIONS.REPORTS_WRITE }), async (req, res) => {
-  try {
-    const { eventName, avenue, eventDate, attendanceCount, summary, highlights } = req.body || {};
-    if (!eventName) return res.status(400).json({ error: "eventName is required." });
-    const doc = {
-      eventName: String(eventName).trim(),
-      avenue: String(avenue || "General"),
-      eventDate: String(eventDate || ""),
-      attendanceCount: Number(attendanceCount || 0),
-      summary: String(summary || ""),
-      highlights: String(highlights || ""),
-      createdBy: req.user.uid,
-      createdByEmail: req.user.email || "",
-      createdAt: new Date().toISOString(),
-    };
-    const ref = await db.collection("event_reports").add(doc);
-    res.status(201).json({ id: ref.id, ...doc });
-  } catch (err) {
-    res.status(500).json({ error: "Failed to save report." });
-  }
-});
-
-app.get("/api/admin/calendar", requireAuth, async (req, res) => {
-  try {
-    const scope = req.query.scope === "core" ? "core" : "bod";
-    const needed = scope === "core" ? PERMISSIONS.CALENDAR_CORE_READ : PERMISSIONS.CALENDAR_BOD_READ;
-    if (!hasPermission(req.user, needed)) return res.status(403).json({ error: "Forbidden" });
-    const snap = await db.collection("calendar_events").where("scope", "==", scope).get();
-    const items = snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => (a.date || "").localeCompare(b.date || ""));
-    res.json({ items });
-  } catch (err) {
-    res.status(500).json({ error: "Failed to load calendar." });
-  }
-});
-
-app.post("/api/admin/calendar", requireAuth, async (req, res) => {
-  try {
-    const { scope = "bod", title, date, avenue = "", notes = "" } = req.body || {};
-    const cleanScope = scope === "core" ? "core" : "bod";
-    const needed = cleanScope === "core" ? PERMISSIONS.CALENDAR_CORE_WRITE : PERMISSIONS.CALENDAR_BOD_WRITE;
-    if (!hasPermission(req.user, needed)) return res.status(403).json({ error: "Forbidden" });
-    if (!title || !date) return res.status(400).json({ error: "title and date are required." });
-    const doc = {
-      scope: cleanScope,
-      title: String(title).trim(),
-      date: String(date).trim(),
-      avenue: String(avenue).trim(),
-      notes: String(notes).trim(),
-      createdBy: req.user.uid,
-      createdAt: new Date().toISOString(),
-    };
-    const ref = await db.collection("calendar_events").add(doc);
-    res.status(201).json({ id: ref.id, ...doc });
-  } catch (err) {
-    res.status(500).json({ error: "Failed to create calendar item." });
-  }
-});
-
-app.delete("/api/admin/calendar/:id", requireAuth, async (req, res) => {
-  try {
-    const docRef = db.collection("calendar_events").doc(req.params.id);
-    const snap = await docRef.get();
-    if (!snap.exists) return res.status(404).json({ error: "Not found" });
-    const scope = snap.data()?.scope === "core" ? "core" : "bod";
-    const needed = scope === "core" ? PERMISSIONS.CALENDAR_CORE_WRITE : PERMISSIONS.CALENDAR_BOD_WRITE;
-    if (!hasPermission(req.user, needed)) return res.status(403).json({ error: "Forbidden" });
-    await docRef.delete();
-    res.json({ success: true });
-  } catch (err) {
-    res.status(500).json({ error: "Failed to delete calendar item." });
-  }
-});
-
-app.patch("/api/admin/saafine/:id/status", requirePermission({ permission: PERMISSIONS.SAA_FINES_WRITE }), async (req, res) => {
-  try {
-    const { status } = req.body || {};
-    const cleanStatus = status === "PAID" ? "PAID" : "UNPAID";
-    await db.collection("saafine").doc(req.params.id).update({
-      status: cleanStatus,
-      statusUpdatedAt: new Date().toISOString(),
-      statusUpdatedBy: req.user.uid,
-    });
-    res.json({ success: true, id: req.params.id, status: cleanStatus });
-  } catch (err) {
-    res.status(500).json({ error: "Failed to update fine status." });
-  }
-});
-
-app.get("/api/admin/budget", requirePermission({ permission: PERMISSIONS.FINANCE_READ }), async (req, res) => {
-  try {
-    const snap = await db.collection("event_budgets").orderBy("createdAt", "desc").get();
-    res.json({ items: snap.docs.map((d) => ({ id: d.id, ...d.data() })) });
-  } catch (err) {
-    res.status(500).json({ error: "Failed to load budget entries." });
-  }
-});
-
-app.post("/api/admin/budget", requirePermission({ permission: PERMISSIONS.FINANCE_WRITE }), async (req, res) => {
-  try {
-    const { eventName, type = "EXPENSE", amount, description = "", receiptUrl = "" } = req.body || {};
-    if (!eventName || amount === undefined) return res.status(400).json({ error: "eventName and amount are required." });
-    const doc = {
-      eventName: String(eventName).trim(),
-      type: type === "INCOME" ? "INCOME" : "EXPENSE",
-      amount: Number(amount),
-      description: String(description).trim(),
-      receiptUrl: String(receiptUrl).trim(),
-      createdBy: req.user.uid,
-      createdAt: new Date().toISOString(),
-    };
-    const ref = await db.collection("event_budgets").add(doc);
-    res.status(201).json({ id: ref.id, ...doc });
-  } catch (err) {
-    res.status(500).json({ error: "Failed to save budget entry." });
-  }
-});
-
-app.post("/api/admin/certificates/approve", requirePermission({ permission: PERMISSIONS.CERTIFICATES_APPROVE }), async (req, res) => {
-  try {
-    const { eventName, memberEmail, memberName } = req.body || {};
-    if (!eventName || !memberEmail) return res.status(400).json({ error: "eventName and memberEmail are required." });
-    const doc = {
-      eventName: String(eventName).trim(),
-      memberEmail: String(memberEmail).trim().toLowerCase(),
-      memberName: String(memberName || memberEmail).trim(),
-      approvedBy: req.user.uid,
-      approvedAt: new Date().toISOString(),
-    };
-    const ref = await db.collection("certificates").add(doc);
-    res.status(201).json({ id: ref.id, ...doc });
-  } catch (err) {
-    res.status(500).json({ error: "Failed to approve certificate." });
-  }
-});
-
-app.get("/api/member/certificates", requireAuth, async (req, res) => {
-  try {
-    const email = String(req.user.email || "").toLowerCase();
-    if (!email) return res.json({ items: [] });
-    const snap = await db.collection("certificates").where("memberEmail", "==", email).get();
-    res.json({ items: snap.docs.map((d) => ({ id: d.id, ...d.data() })) });
-  } catch (err) {
-    res.status(500).json({ error: "Failed to load certificates." });
-  }
-});
-
 if (isMainModule) {
   const envCheck = validateStartupEnv(process.env);
   if (!envCheck.ok) {
