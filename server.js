@@ -1465,7 +1465,10 @@ app.delete(
   requirePermission({ permission: PERMISSIONS.CACHE_MANAGE }),
   async (req, res) => {
     try {
-      await db.collection("sync_outbox").doc(req.params.id).delete();
+      const ref = db.collection("sync_outbox").doc(req.params.id);
+      const snap = await ref.get();
+      if (!snap.exists) return res.status(404).json({ error: "Sync record not found." });
+      await ref.delete();
       res.json({ success: true, deletedId: req.params.id });
     } catch (error) {
       res.status(500).json({ error: "Failed to dismiss sync record." });
@@ -1479,11 +1482,13 @@ app.delete(
   async (req, res) => {
     try {
       const failures = await listFailedSyncs(db);
-      const batch = db.batch();
-      for (const item of failures) {
-        batch.delete(db.collection("sync_outbox").doc(item.id));
+      for (let i = 0; i < failures.length; i += 450) {
+        const batch = db.batch();
+        for (const item of failures.slice(i, i + 450)) {
+          batch.delete(db.collection("sync_outbox").doc(item.id));
+        }
+        await batch.commit();
       }
-      await batch.commit();
       res.json({ success: true, cleared: failures.length });
     } catch (error) {
       res.status(500).json({ error: "Failed to clear sync outbox." });
@@ -1566,8 +1571,8 @@ app.post("/api/admin/reports", requirePermission({ permission: PERMISSIONS.REPOR
       return res.status(403).json({ error: "You are not assigned to this avenue." });
     }
     const countNum = Number(attendanceCount || 0);
-    if (!Number.isFinite(countNum) || countNum < 0) {
-      return res.status(400).json({ error: "attendanceCount must be a non-negative number." });
+    if (!Number.isFinite(countNum) || countNum < 0 || countNum > 50000) {
+      return res.status(400).json({ error: "attendanceCount must be between 0 and 50000." });
     }
     const doc = {
       eventName: String(eventName).trim().slice(0, 150),
@@ -1592,7 +1597,7 @@ app.get("/api/admin/calendar", requireAuth, async (req, res) => {
     const scope = req.query.scope === "core" ? "core" : "bod";
     const needed = scope === "core" ? PERMISSIONS.CALENDAR_CORE_READ : PERMISSIONS.CALENDAR_BOD_READ;
     if (!hasPermission(req.user, needed)) return res.status(403).json({ error: "Forbidden" });
-    const snap = await db.collection("calendar_events").where("scope", "==", scope).get();
+    const snap = await db.collection("calendar_events").where("scope", "==", scope).limit(200).get();
     const items = snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => (a.date || "").localeCompare(b.date || ""));
     res.json({ items });
   } catch (err) {
@@ -1647,7 +1652,10 @@ app.delete("/api/admin/calendar/:id", requireAuth, async (req, res) => {
 app.patch("/api/admin/saafine/:id/status", requirePermission({ permission: PERMISSIONS.SAA_FINES_WRITE }), async (req, res) => {
   try {
     const { status } = req.body || {};
-    const cleanStatus = status === "PAID" ? "PAID" : "UNPAID";
+    if (status !== "PAID" && status !== "UNPAID") {
+      return res.status(400).json({ error: "status must be PAID or UNPAID." });
+    }
+    const cleanStatus = status;
     const fineRef = db.collection("saafine").doc(req.params.id);
     const snap = await fineRef.get();
     if (!snap.exists) return res.status(404).json({ error: "Fine record not found." });
@@ -1675,8 +1683,13 @@ app.post("/api/admin/budget", requirePermission({ permission: PERMISSIONS.FINANC
   try {
     const { eventName, type = "EXPENSE", amount, description = "", receiptUrl = "" } = req.body || {};
     if (!eventName || amount === undefined) return res.status(400).json({ error: "eventName and amount are required." });
+    if (type !== "INCOME" && type !== "EXPENSE") {
+      return res.status(400).json({ error: "type must be INCOME or EXPENSE." });
+    }
     const amt = Number(amount);
-    if (!Number.isFinite(amt) || amt < 0) return res.status(400).json({ error: "amount must be a non-negative number." });
+    if (!Number.isFinite(amt) || amt < 0 || amt > 10000000) {
+      return res.status(400).json({ error: "amount must be between 0 and 10000000." });
+    }
     const cleanReceipt = String(receiptUrl || "").trim();
     if (cleanReceipt && !/^https?:\/\//i.test(cleanReceipt)) {
       return res.status(400).json({ error: "receiptUrl must start with http:// or https://" });
@@ -1711,7 +1724,7 @@ app.post("/api/admin/certificates/approve", requirePermission({ permission: PERM
     const doc = {
       eventName: cleanEvent,
       memberEmail: cleanEmail,
-      memberName: String(memberName || memberEmail).trim(),
+      memberName: String(memberName || cleanEmail).trim().slice(0, 120),
       approvedBy: req.user.uid,
       approvedAt: new Date().toISOString(),
     };
