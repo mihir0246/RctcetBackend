@@ -560,9 +560,18 @@ app.post(
       }
       const allowedValues = new Set(
         Object.values(PERMISSIONS).filter(
-          (p) => p !== PERMISSIONS.TECHNICAL_DASHBOARD_READ && p !== PERMISSIONS.SECURITY_AUDIT_READ
+          (p) =>
+            p !== PERMISSIONS.TECHNICAL_DASHBOARD_READ &&
+            p !== PERMISSIONS.SECURITY_AUDIT_READ &&
+            p !== PERMISSIONS.ROLES_MANAGE
         )
       );
+      const OFFICIAL_AVENUES = new Set([
+        "Sports", "Shiksha", "Club Service", "Community Service", "Public Relations",
+        "Digital Communication", "Social media relations", "Entrepreneurship Development",
+        "Editorial Service", "Partners in Service", "Professional Development",
+        "International Service", "Marketing", "Club Ambassador",
+      ]);
       const cleanExtra = Array.isArray(extraPermissions)
         ? [...new Set(extraPermissions.filter((p) => allowedValues.has(p)))]
         : [];
@@ -1484,10 +1493,23 @@ app.delete(
 /*   PHASE 1: POA, REPORTS, CALENDARS, SAA STATUS, BUDGET, CERTIFICATES       */
 /* -------------------------------------------------------------------------- */
 
+const isExecutive = (user) =>
+  user?.position === "PRESIDENT" || (Array.isArray(user?.roles) && user.roles.includes("TECHNICAL_CUSTODIAN"));
+
+const hasAvenueAccess = (user, avenue) => {
+  if (isExecutive(user)) return true;
+  const assigned = Array.isArray(user?.assignedAvenues) ? user.assignedAvenues : [];
+  if (assigned.length === 0 || assigned.includes("ALL")) return true;
+  return assigned.includes(avenue);
+};
+
 app.get("/api/admin/poa", requirePermission({ permission: PERMISSIONS.POA_READ }), async (req, res) => {
   try {
-    const snap = await db.collection("poas").orderBy("createdAt", "desc").get();
-    res.json({ items: snap.docs.map((d) => ({ id: d.id, ...d.data() })) });
+    const snap = await db.collection("poas").orderBy("createdAt", "desc").limit(200).get();
+    const items = snap.docs
+      .map((d) => ({ id: d.id, ...d.data() }))
+      .filter((item) => hasAvenueAccess(req.user, item.avenue));
+    res.json({ items });
   } catch (err) {
     res.status(500).json({ error: "Failed to load POAs." });
   }
@@ -1497,6 +1519,10 @@ app.post("/api/admin/poa", requirePermission({ permission: PERMISSIONS.POA_WRITE
   try {
     const { eventName, avenue, targetDate, objectives, budgetEstimate } = req.body || {};
     if (!eventName || !avenue) return res.status(400).json({ error: "eventName and avenue are required." });
+    const cleanAvenue = String(avenue).trim();
+    if (!hasAvenueAccess(req.user, cleanAvenue)) {
+      return res.status(403).json({ error: "You are not assigned to this avenue." });
+    }
     const doc = {
       eventName: String(eventName).trim(),
       avenue: String(avenue).trim(),
@@ -1516,8 +1542,11 @@ app.post("/api/admin/poa", requirePermission({ permission: PERMISSIONS.POA_WRITE
 
 app.get("/api/admin/reports", requirePermission({ permission: PERMISSIONS.REPORTS_READ }), async (req, res) => {
   try {
-    const snap = await db.collection("event_reports").orderBy("createdAt", "desc").get();
-    res.json({ items: snap.docs.map((d) => ({ id: d.id, ...d.data() })) });
+    const snap = await db.collection("event_reports").orderBy("createdAt", "desc").limit(200).get();
+    const items = snap.docs
+      .map((d) => ({ id: d.id, ...d.data() }))
+      .filter((item) => hasAvenueAccess(req.user, item.avenue));
+    res.json({ items });
   } catch (err) {
     res.status(500).json({ error: "Failed to load reports." });
   }
@@ -1527,11 +1556,19 @@ app.post("/api/admin/reports", requirePermission({ permission: PERMISSIONS.REPOR
   try {
     const { eventName, avenue, eventDate, attendanceCount, summary, highlights } = req.body || {};
     if (!eventName) return res.status(400).json({ error: "eventName is required." });
+    const cleanAvenue = String(avenue || "General").trim();
+    if (!hasAvenueAccess(req.user, cleanAvenue)) {
+      return res.status(403).json({ error: "You are not assigned to this avenue." });
+    }
+    const countNum = Number(attendanceCount || 0);
+    if (!Number.isFinite(countNum) || countNum < 0) {
+      return res.status(400).json({ error: "attendanceCount must be a non-negative number." });
+    }
     const doc = {
       eventName: String(eventName).trim(),
-      avenue: String(avenue || "General"),
+      avenue: cleanAvenue,
       eventDate: String(eventDate || ""),
-      attendanceCount: Number(attendanceCount || 0),
+      attendanceCount: countNum,
       summary: String(summary || ""),
       highlights: String(highlights || ""),
       createdBy: req.user.uid,
@@ -1589,6 +1626,9 @@ app.delete("/api/admin/calendar/:id", requireAuth, async (req, res) => {
     const scope = snap.data()?.scope === "core" ? "core" : "bod";
     const needed = scope === "core" ? PERMISSIONS.CALENDAR_CORE_WRITE : PERMISSIONS.CALENDAR_BOD_WRITE;
     if (!hasPermission(req.user, needed)) return res.status(403).json({ error: "Forbidden" });
+    if (scope === "bod" && !isExecutive(req.user) && snap.data()?.createdBy !== req.user.uid) {
+      return res.status(403).json({ error: "You can only delete your own BOD calendar entries." });
+    }
     await docRef.delete();
     res.json({ success: true });
   } catch (err) {
@@ -1600,7 +1640,10 @@ app.patch("/api/admin/saafine/:id/status", requirePermission({ permission: PERMI
   try {
     const { status } = req.body || {};
     const cleanStatus = status === "PAID" ? "PAID" : "UNPAID";
-    await db.collection("saafine").doc(req.params.id).update({
+    const fineRef = db.collection("saafine").doc(req.params.id);
+    const snap = await fineRef.get();
+    if (!snap.exists) return res.status(404).json({ error: "Fine record not found." });
+    await fineRef.update({
       status: cleanStatus,
       statusUpdatedAt: new Date().toISOString(),
       statusUpdatedBy: req.user.uid,
@@ -1613,7 +1656,7 @@ app.patch("/api/admin/saafine/:id/status", requirePermission({ permission: PERMI
 
 app.get("/api/admin/budget", requirePermission({ permission: PERMISSIONS.FINANCE_READ }), async (req, res) => {
   try {
-    const snap = await db.collection("event_budgets").orderBy("createdAt", "desc").get();
+    const snap = await db.collection("event_budgets").orderBy("createdAt", "desc").limit(200).get();
     res.json({ items: snap.docs.map((d) => ({ id: d.id, ...d.data() })) });
   } catch (err) {
     res.status(500).json({ error: "Failed to load budget entries." });
@@ -1624,12 +1667,18 @@ app.post("/api/admin/budget", requirePermission({ permission: PERMISSIONS.FINANC
   try {
     const { eventName, type = "EXPENSE", amount, description = "", receiptUrl = "" } = req.body || {};
     if (!eventName || amount === undefined) return res.status(400).json({ error: "eventName and amount are required." });
+    const amt = Number(amount);
+    if (!Number.isFinite(amt) || amt < 0) return res.status(400).json({ error: "amount must be a non-negative number." });
+    const cleanReceipt = String(receiptUrl || "").trim();
+    if (cleanReceipt && !/^https?:\/\//i.test(cleanReceipt)) {
+      return res.status(400).json({ error: "receiptUrl must start with http:// or https://" });
+    }
     const doc = {
       eventName: String(eventName).trim(),
       type: type === "INCOME" ? "INCOME" : "EXPENSE",
-      amount: Number(amount),
+      amount: amt,
       description: String(description).trim(),
-      receiptUrl: String(receiptUrl).trim(),
+      receiptUrl: cleanReceipt,
       createdBy: req.user.uid,
       createdAt: new Date().toISOString(),
     };
@@ -1644,9 +1693,13 @@ app.post("/api/admin/certificates/approve", requirePermission({ permission: PERM
   try {
     const { eventName, memberEmail, memberName } = req.body || {};
     if (!eventName || !memberEmail) return res.status(400).json({ error: "eventName and memberEmail are required." });
+    const cleanEvent = String(eventName).trim();
+    const cleanEmail = String(memberEmail).trim().toLowerCase();
+    const existing = await db.collection("certificates").where("memberEmail", "==", cleanEmail).where("eventName", "==", cleanEvent).limit(1).get();
+    if (!existing.empty) return res.status(409).json({ error: "Certificate already approved for this member and event." });
     const doc = {
-      eventName: String(eventName).trim(),
-      memberEmail: String(memberEmail).trim().toLowerCase(),
+      eventName: cleanEvent,
+      memberEmail: cleanEmail,
       memberName: String(memberName || memberEmail).trim(),
       approvedBy: req.user.uid,
       approvedAt: new Date().toISOString(),
