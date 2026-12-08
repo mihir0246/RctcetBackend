@@ -575,8 +575,9 @@ app.post(
       const cleanExtra = Array.isArray(extraPermissions)
         ? [...new Set(extraPermissions.filter((p) => allowedValues.has(p)))]
         : [];
+      const extraSet = new Set(cleanExtra);
       const cleanRevoked = Array.isArray(revokedPermissions)
-        ? [...new Set(revokedPermissions.filter((p) => allowedValues.has(p)))]
+        ? [...new Set(revokedPermissions.filter((p) => allowedValues.has(p) && !extraSet.has(p)))]
         : [];
 
       const userRef = db.collection("users").doc(targetUid);
@@ -1523,12 +1524,16 @@ app.post("/api/admin/poa", requirePermission({ permission: PERMISSIONS.POA_WRITE
     if (!hasAvenueAccess(req.user, cleanAvenue)) {
       return res.status(403).json({ error: "You are not assigned to this avenue." });
     }
+    const cleanTargetDate = String(targetDate || "").trim();
+    if (cleanTargetDate && !/^\d{4}-\d{2}-\d{2}$/.test(cleanTargetDate)) {
+      return res.status(400).json({ error: "targetDate must be YYYY-MM-DD." });
+    }
     const doc = {
-      eventName: String(eventName).trim(),
-      avenue: String(avenue).trim(),
-      targetDate: String(targetDate || ""),
-      objectives: String(objectives || ""),
-      budgetEstimate: String(budgetEstimate || ""),
+      eventName: String(eventName).trim().slice(0, 150),
+      avenue: cleanAvenue.slice(0, 80),
+      targetDate: cleanTargetDate,
+      objectives: String(objectives || "").slice(0, 2000),
+      budgetEstimate: String(budgetEstimate || "").slice(0, 60),
       createdBy: req.user.uid,
       createdByEmail: req.user.email || "",
       createdAt: new Date().toISOString(),
@@ -1565,12 +1570,12 @@ app.post("/api/admin/reports", requirePermission({ permission: PERMISSIONS.REPOR
       return res.status(400).json({ error: "attendanceCount must be a non-negative number." });
     }
     const doc = {
-      eventName: String(eventName).trim(),
-      avenue: cleanAvenue,
-      eventDate: String(eventDate || ""),
+      eventName: String(eventName).trim().slice(0, 150),
+      avenue: cleanAvenue.slice(0, 80),
+      eventDate: String(eventDate || "").slice(0, 20),
       attendanceCount: countNum,
-      summary: String(summary || ""),
-      highlights: String(highlights || ""),
+      summary: String(summary || "").slice(0, 3000),
+      highlights: String(highlights || "").slice(0, 1500),
       createdBy: req.user.uid,
       createdByEmail: req.user.email || "",
       createdAt: new Date().toISOString(),
@@ -1602,12 +1607,15 @@ app.post("/api/admin/calendar", requireAuth, async (req, res) => {
     const needed = cleanScope === "core" ? PERMISSIONS.CALENDAR_CORE_WRITE : PERMISSIONS.CALENDAR_BOD_WRITE;
     if (!hasPermission(req.user, needed)) return res.status(403).json({ error: "Forbidden" });
     if (!title || !date) return res.status(400).json({ error: "title and date are required." });
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(date).trim())) {
+      return res.status(400).json({ error: "date must be YYYY-MM-DD." });
+    }
     const doc = {
       scope: cleanScope,
-      title: String(title).trim(),
+      title: String(title).trim().slice(0, 150),
       date: String(date).trim(),
-      avenue: String(avenue).trim(),
-      notes: String(notes).trim(),
+      avenue: String(avenue).trim().slice(0, 80),
+      notes: String(notes).trim().slice(0, 1000),
       createdBy: req.user.uid,
       createdAt: new Date().toISOString(),
     };
@@ -1674,10 +1682,10 @@ app.post("/api/admin/budget", requirePermission({ permission: PERMISSIONS.FINANC
       return res.status(400).json({ error: "receiptUrl must start with http:// or https://" });
     }
     const doc = {
-      eventName: String(eventName).trim(),
+      eventName: String(eventName).trim().slice(0, 150),
       type: type === "INCOME" ? "INCOME" : "EXPENSE",
       amount: amt,
-      description: String(description).trim(),
+      description: String(description).trim().slice(0, 500),
       receiptUrl: cleanReceipt,
       createdBy: req.user.uid,
       createdAt: new Date().toISOString(),
@@ -1693,8 +1701,11 @@ app.post("/api/admin/certificates/approve", requirePermission({ permission: PERM
   try {
     const { eventName, memberEmail, memberName } = req.body || {};
     if (!eventName || !memberEmail) return res.status(400).json({ error: "eventName and memberEmail are required." });
-    const cleanEvent = String(eventName).trim();
+    const cleanEvent = String(eventName).trim().slice(0, 150);
     const cleanEmail = String(memberEmail).trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return res.status(400).json({ error: "Invalid memberEmail format." });
+    }
     const existing = await db.collection("certificates").where("memberEmail", "==", cleanEmail).where("eventName", "==", cleanEvent).limit(1).get();
     if (!existing.empty) return res.status(409).json({ error: "Certificate already approved for this member and event." });
     const doc = {
@@ -1715,7 +1726,7 @@ app.get("/api/member/certificates", requireAuth, async (req, res) => {
   try {
     const email = String(req.user.email || "").toLowerCase();
     if (!email) return res.json({ items: [] });
-    const snap = await db.collection("certificates").where("memberEmail", "==", email).get();
+    const snap = await db.collection("certificates").where("memberEmail", "==", email).limit(100).get();
     res.json({ items: snap.docs.map((d) => ({ id: d.id, ...d.data() })) });
   } catch (err) {
     res.status(500).json({ error: "Failed to load certificates." });
