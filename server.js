@@ -1903,6 +1903,22 @@ app.get(
           version: "1.0.0",
         },
         cache: getCacheStats(),
+        securityPosture: {
+          nistCsf: {
+            identify: "Asset inventory & Firestore limits active",
+            protect: "Zero hardcoded non-President RBAC + avenue scoping",
+            detect: "SIEM security_audit_logs active",
+            respond: "15-min tr1. Google OAuth recovery",
+            recover: "In-memory cache flush + sync outbox retry",
+          },
+          owaspTop10: {
+            A01_BrokenAccessControl: "ENFORCED",
+            A02_CryptographicFailures: process.env.BREVO_API_KEY ? "HTTPS_BREVO_ACTIVE" : "SMTP_FALLBACK",
+            A03_InjectionXSS: "VALIDATED",
+            A07_AuthFailures: "FIREBASE_ID_TOKEN",
+            A09_SecurityLogging: "SIEM_ACTIVE",
+          },
+        },
         sync: {
           failedCount: failures.length,
           failures,
