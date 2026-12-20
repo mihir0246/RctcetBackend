@@ -18,7 +18,7 @@ export async function getHrdReport() {
     // Normalise names since older db might use different cases
     const firstName = data["First Name"] || data["Name"] || "";
     const lastName = data["Last Name"] || "";
-    const fullName = `${firstName} ${lastName}`.trim();
+    const fullName = `${firstName} ${lastName}`.replace(/\s+/g, " ").trim();
 
     return {
       id: doc.id,
@@ -63,7 +63,7 @@ export async function getHrdReport() {
 
   attendanceSnapshot.forEach(doc => {
     const data = doc.data();
-    attendanceRecords[data.eventName] = (data.attendees || []).map(a => String(a.name).toLowerCase().trim());
+    attendanceRecords[data.eventName] = (data.attendees || []).map(a => String(a.name).toLowerCase().replace(/\s+/g, " ").trim());
   });
 
   // 4. Calculate Attendance & Streak
