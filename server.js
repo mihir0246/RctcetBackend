@@ -1715,8 +1715,12 @@ app.post("/api/admin/budget", requirePermission({ permission: PERMISSIONS.FINANC
 
 app.post("/api/admin/certificates/approve", requirePermission({ permission: PERMISSIONS.CERTIFICATES_APPROVE }), async (req, res) => {
   try {
-    const { eventName, memberEmail, memberName } = req.body || {};
+    const { eventName, memberEmail, memberName, certificateUrl = "" } = req.body || {};
     if (!eventName || !memberEmail) return res.status(400).json({ error: "eventName and memberEmail are required." });
+    const cleanCertUrl = String(certificateUrl || "").trim();
+    if (cleanCertUrl && !/^https?:\/\//i.test(cleanCertUrl)) {
+      return res.status(400).json({ error: "certificateUrl must start with http:// or https://" });
+    }
     const cleanEvent = String(eventName).trim().slice(0, 150);
     const cleanEmail = String(memberEmail).trim().toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
@@ -1728,6 +1732,7 @@ app.post("/api/admin/certificates/approve", requirePermission({ permission: PERM
       eventName: cleanEvent,
       memberEmail: cleanEmail,
       memberName: String(memberName || cleanEmail).trim().slice(0, 120),
+      ...(cleanCertUrl ? { certificateUrl: cleanCertUrl } : {}),
       approvedBy: req.user.uid,
       approvedAt: new Date().toISOString(),
     };
