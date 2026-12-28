@@ -1877,6 +1877,24 @@ app.post("/api/technical/recovery/google", async (req, res) => {
   }
 });
 
+app.use((req, res, next) => {
+  const traps = ["/wp-login.php", "/.env", "/phpmyadmin", "/api/admin/export-db"];
+  if (traps.includes(req.path.toLowerCase())) {
+    if (db) {
+      db.collection("security_audit_logs").add({
+        actorUid: `ip:${req.ip || "unknown"}`,
+        action: "HONEYPOT_TRIGGERED",
+        resource: req.path,
+        userAgent: String(req.headers["user-agent"] || "").slice(0, 120),
+        timestamp: new Date().toISOString(),
+        outcome: "BLOCKED",
+      }).catch(() => {});
+    }
+    return res.status(404).json({ error: "Not found" });
+  }
+  next();
+});
+
 app.get(
   "/api/technical/dashboard",
   requireTechnicalCustodian,
