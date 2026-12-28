@@ -1414,6 +1414,19 @@ app.post(
 
 // ADMIN: In-Memory Cache Diagnostics and Manual Purge
 app.get(
+  "/api/admin/security-audit",
+  requirePermission({ permission: PERMISSIONS.ROLES_MANAGE }),
+  async (req, res) => {
+    try {
+      const snap = await db.collection("security_audit_logs").orderBy("timestamp", "desc").limit(50).get();
+      res.json({ logs: snap.docs.map((d) => ({ id: d.id, ...d.data() })) });
+    } catch (error) {
+      res.status(500).json({ error: "Failed to load security audit logs." });
+    }
+  }
+);
+
+app.get(
   "/api/admin/cache/stats",
   requirePermission({ permission: PERMISSIONS.SYSTEM_DIAGNOSTICS_READ }),
   (req, res) => {
